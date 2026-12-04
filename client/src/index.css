@@ -1289,3 +1289,16 @@ html[data-font-scale="large"] .modal-content, html[data-font-scale="xlarge"] .mo
   max-height: calc(90vh / var(--font-scale)) !important;
   overflow-y: auto;
 }
+
+/* 홈: 오늘 신청한 모임 */
+.today-card { margin: 0 0 14px; padding: 14px 16px; border-radius: var(--radius-lg); background: linear-gradient(135deg, #2f6fed 0%, #2156d9 100%); color: #fff; box-shadow: var(--shadow-sm); cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
+.today-card .today-label { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 700; opacity: 0.9; }
+.today-card .today-status { background: rgba(255,255,255,0.18); padding: 2px 8px; border-radius: 999px; }
+.today-card .today-title { font-size: 17px; font-weight: 800; letter-spacing: -0.02em; }
+.today-card .today-meta { font-size: 13px; opacity: 0.9; }
+.today-card .mini-btn { align-self: flex-start; margin-top: 6px; background: rgba(255,255,255,0.16); color: #fff; border-color: rgba(255,255,255,0.3); }
+.today-card .mini-btn:hover { background: rgba(255,255,255,0.26); color: #fff; }
+.new-badge { display: inline-flex; align-items: center; font-size: 10.5px; font-weight: 800; color: #d63b1f; background: #fdece8; padding: 1px 6px; border-radius: 6px; }
+.feed-search { display: flex; align-items: center; gap: 8px; margin: 10px 16px; padding: 0 6px 0 12px; height: 38px; border: 1px solid var(--color-border); border-radius: 10px; background: #fff; color: var(--color-text-muted); }
+.feed-search input { flex: 1; border: none; outline: none; font: inherit; font-size: 13.5px; background: transparent; color: var(--color-text-main); min-width: 0; }
+.feed-search input::-webkit-search-cancel-button { display: none; }

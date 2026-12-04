@@ -82,7 +82,7 @@ const quick = labels => labels.slice(0, 10).map(item => typeof item === 'string'
   : { label: cut(item.label, 14), action: 'message', messageText: item.text });
 export const skillText = (text, replies = []) => ({ version: '2.0', template: {
   outputs: [{ simpleText: { text: cut(text, 1000) } }], ...(replies.length ? { quickReplies: quick(replies) } : {}) } });
-const MENU = ['메시지', '문의', '일정', '내 일정', '도움말'];
+const MENU = ['메시지', '문의', '일정', '내 일정', '공지', '도움말'];
 const HELP = [
   '모영 카카오톡 채널입니다.',
   '· 메시지: 받은 1:1 메시지 보기',
@@ -91,6 +91,7 @@ const HELP = [
   '· 참석 1 / 참석 취소 1: 목록 번호로 신청·취소',
   '· 대기 1 / 대기 취소 1: 정원이 찬 모임 대기',
   '· 내 일정: 신청한 모임 보기',
+  '· 공지: 최신 교회 공지',
   '· 알림 끄기 / 알림 켜기',
   '· 연결 해제',
 ].join('\n');
@@ -173,6 +174,17 @@ async function upcoming(db, linkRef, user) {
   return skillText(['다가오는 모임', ...lines, '', '"참석 1"처럼 번호를 보내면 신청됩니다.'].join('\n'), [...replies, '내 일정']);
 }
 
+// 홈 화면과 같은 기준의 최신 교회 공지 1개(숨김 처리한 공지 제외).
+async function latestNotice(db, config) {
+  const notice = (await db.collection('notices').get()).docs.map(d => d.data())
+    .filter(n => n.is_active === undefined || n.is_active === 1)
+    .map(n => ({ ...n, at: new Date(n.created_at || 0).getTime() || Number(n.id) || 0 }))
+    .sort((a, b) => b.at - a.at)[0];
+  if (!notice) return skillText('지금 올라온 교회 공지가 없습니다.', MENU);
+  return skillText([`[교회 공지] ${notice.title ?? ''}`, '', cut(String(notice.content ?? ''), 700), notice.author_name ? `- ${notice.author_name}` : null, '', siteOf(config)]
+    .filter(line => line !== null).join('\n'), ['일정', '내 일정']);
+}
+
 async function myList(db, linkRef, user) {
   const list = (await mySchedules(db, user)).slice(0, 9);
   if (!list.length) return skillText('신청한 모임이 없습니다. "일정"에서 다가오는 모임을 확인해 보세요.', ['일정']);
@@ -252,6 +264,7 @@ async function converse(db, request, config, botUserKey, plusfriendUserKey) {
   };
 
   if (['도움말', '시작', '메뉴', '처음으로'].includes(said)) return skillText(HELP, MENU);
+  if (['공지', '교회 공지', '공지사항'].includes(said)) return await latestNotice(db, config);
   if (['메시지', '메시지함', '받은 메시지'].includes(said)) return await showThreads(db, linkDoc.ref, user);
   const open = said.match(/^대화\s?(\d)$/);
   if (open) {
@@ -348,6 +361,7 @@ function scheduleNotice(item, club, config) {
   if (item.location) lines.push(`장소: ${item.location}`);
   if (item.fee_info) lines.push(`회비: ${item.fee_info}`);
   if (item.max_attendees) lines.push(`모집: ${item.max_attendees}명`);
+  if (item.action === 'created' && item.repeat_count > 1) lines.push(`매주 같은 시간 ${item.repeat_count}회 열립니다.`);
   if (item.action === 'updated' && item.changes?.length) lines.push(`변경: ${item.changes.join(', ')}`);
   if (item.action === 'cancelled') lines.push('신청하신 모임이 취소되었습니다.');
   if (item.action === 'reminder') lines.push('신청하신 모임을 잊지 마세요. 못 오시면 "내 일정"에서 취소해 주세요.');

@@ -162,7 +162,7 @@ async function queueScheduleNotice(db: any, action: 'created' | 'updated' | 'can
   await db.collection(OUTBOX).add(outboxEntry({
     type: 'schedule', action, club_id: Number(sched.club_id), schedule_id: Number(sched.id), actor_id: actor?.id ?? null,
     title: sched.title ?? '', event_date: sched.event_date ?? '', location: sched.location ?? '', fee_info: sched.fee_info ?? '',
-    max_attendees: sched.max_attendees ?? null, changes, attendee_ids: attendeeIds,
+    max_attendees: sched.max_attendees ?? null, changes, attendee_ids: attendeeIds, repeat_count: sched.repeat_count > 1 ? sched.repeat_count : undefined,
   }));
 }
 
@@ -894,6 +894,11 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
           const rawMax = body?.max_attendees ?? body?.maxAttendees;
           const max_attendees = rawMax === undefined || rawMax === null || rawMax === '' ? undefined : Number(rawMax);
           if (max_attendees !== undefined && (!Number.isInteger(max_attendees) || max_attendees < 1 || max_attendees > 1000)) return makeResponse({ error: '모집 인원은 1명 이상 숫자로 입력해 주세요.' }, 400);
+          // 매주 반복: 같은 요일·시간으로 최대 8주치를 한 번에 만든다(첫 일정 포함 횟수).
+          const rawRepeat = body?.repeat_weeks ?? body?.repeatWeeks ?? 1;
+          const repeat = Number(rawRepeat);
+          if (!Number.isInteger(repeat) || repeat < 1 || repeat > 8) return makeResponse({ error: '반복 횟수는 1~8주로 입력해 주세요.' }, 400);
+          if (repeat > 1 && !/^\d{4}-\d{2}-\d{2}/.test(String(event_date))) return makeResponse({ error: '반복 일정은 날짜를 YYYY-MM-DD 형식으로 입력해 주세요.' }, 400);
           const newSched = {
             feedSchemaVersion: 1, feedClubId: String(clubId),
             ...times,
@@ -911,9 +916,17 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
             created_at: new Date().toISOString()
           };
 
-          await createWithParticipants(db, 'club_schedules', `sched_${newSched.id}`, newSched, newSched.attendees);
-          if (wantsKakao(body)) await queueScheduleNotice(db, 'created', newSched, user);
-          return makeResponse({ message: '일정이 생성되었습니다.', schedule: newSched });
+          const repeats = Array.from({ length: repeat - 1 }, (_, i) => {
+            const day = new Date(Date.parse(String(event_date).slice(0, 10) + 'T00:00:00Z') + (i + 1) * 7 * 86400000).toISOString().slice(0, 10);
+            const shifted = day + String(event_date).slice(10);
+            // 반복분은 상단 고정 없이 만든다(첫 일정만 고정).
+            return { ...newSched, ...scheduleTimes({ event_date: shifted }), id: newSched.id + i + 1, event_date: shifted, is_pinned: 0, repeat_of: newSched.id };
+          });
+          const all = [newSched, ...repeats];
+          await Promise.all(all.map(item => createWithParticipants(db, 'club_schedules', `sched_${item.id}`, item, [])));
+          // 카카오 알림은 첫 일정 한 번만, 반복 횟수를 함께 알린다.
+          if (wantsKakao(body)) await queueScheduleNotice(db, 'created', { ...newSched, repeat_count: repeat }, user);
+          return makeResponse({ message: repeat > 1 ? `매주 ${repeat}회 일정을 만들었습니다.` : '일정이 생성되었습니다.', schedule: newSched, schedules: all });
         }
 
         // PUT /api/clubs/:id/schedules/:schedId/pin

@@ -8,7 +8,7 @@ import {
   ArrowLeft, Edit3, Image as ImageIcon, X, Trash2,
   Send, CornerDownRight, Heart, Handshake,
   Pin, PinOff, MoreVertical, MessageCircle, Calendar, Vote,
-  Clock, MapPin, DollarSign, Wallet, Plus, Check, Eye, BarChart3, Loader2, RefreshCw, Link2
+  Clock, MapPin, DollarSign, Wallet, Plus, Check, Eye, BarChart3, Loader2, RefreshCw, Link2, Search
 } from 'lucide-react';
 import { ClubAnalyticsModal } from '../components/ClubAnalyticsModal';
 import { ScheduleActions } from '../components/ScheduleActions';
@@ -77,6 +77,8 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
   // 수정 중인 일정 ID(없으면 새 일정). 카카오톡 채널 알림은 기본으로 보낸다.
   const [editingSchedId, setEditingSchedId] = useState<number | null>(null);
   const [schedNotify, setSchedNotify] = useState(true);
+  // 새 일정만: 매주 같은 요일·시간으로 몇 번 만들지(첫 일정 포함).
+  const [schedRepeat, setSchedRepeat] = useState(1);
   const [attendingScheduleId, setAttendingScheduleId] = useState<number | null>(null);
   // 총무: 일정 참석자 전원에게 1:1 메시지
   const [attendeeMsgSched, setAttendeeMsgSched] = useState<ClubScheduleItem | null>(null);
@@ -93,6 +95,12 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
   // 게시글 링크(?post=)도 같은 방식으로 찾아가 강조한다.
   const focusPostRef = useRef<string | null>(new URLSearchParams(window.location.search).get('post'));
   const [highlightPostId, setHighlightPostId] = useState<number | null>(null);
+  // 피드 검색(불러온 글·일정·투표에서 찾는다).
+  const [feedQuery, setFeedQuery] = useState('');
+  // 지난번 이 모영을 본 시각. 그 뒤에 남이 올린 글·일정·투표에 '새 글'을 붙인다(처음 방문은 표시 없음).
+  const seenAtRef = useRef<string | null>((() => {
+    try { return JSON.parse(accountCache.getItem('dfmc_seen_cache') || '{}')[clubId] || null; } catch { return null; }
+  })());
 
   // Feed Post Creation & Explorer File Upload
   const [postContent, setPostContent] = useState('');
@@ -877,6 +885,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
     setSchedLocation('');
     setSchedFee('10,000원');
     setSchedMax('');
+    setSchedRepeat(1);
   };
 
   // 기존 일정 문구(YYYY-MM-DD HH:MM ~ HH:MM)를 폼에 채워 수정 창을 연다.
@@ -943,7 +952,8 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
           location: schedLocation.trim(),
           fee_info: schedFee.trim() || '10,000원',
           max_attendees: schedMax.trim() ? Number(schedMax) : null,
-          notify_kakao: schedNotify
+          notify_kakao: schedNotify,
+          ...(!editingId && schedRepeat > 1 ? { repeat_weeks: schedRepeat } : {})
         }),
       });
       const resData = await res.json();
@@ -959,11 +969,12 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
         }) } : prev);
         return;
       }
-      // Optimistic add schedule
+      // Optimistic add schedule (매주 반복이면 만든 일정 모두)
       if (resData.schedule) {
+        const added = Array.isArray(resData.schedules) && resData.schedules.length ? resData.schedules : [resData.schedule];
         setData(prev => {
           if (!prev) return prev;
-          return { ...prev, schedules: [...prev.schedules, resData.schedule] };
+          return { ...prev, schedules: [...prev.schedules, ...added] };
         });
       } else {
         loadClubData();
@@ -1072,6 +1083,20 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
     return () => window.clearTimeout(timer);
   }, [data]);
 
+  // 피드를 불러오면 이번 방문 시각을 저장한다(화면에는 들어올 때의 기준을 계속 쓴다).
+  const feedLoaded = Boolean(data);
+  useEffect(() => {
+    if (!feedLoaded) return;
+    try {
+      const map = JSON.parse(accountCache.getItem('dfmc_seen_cache') || '{}');
+      map[clubId] = new Date().toISOString();
+      accountCache.setItem('dfmc_seen_cache', JSON.stringify(map));
+    } catch {}
+  }, [feedLoaded, clubId]);
+  const isNew = (createdAt?: string, authorId?: number) => Boolean(seenAtRef.current && createdAt && createdAt > seenAtRef.current
+    && (authorId === undefined || Number(authorId) !== Number(user.id)));
+  const newBadge = <span className="new-badge">새 글</span>;
+
   const copyPostLink = async (postId: number) => {
     const ok = await copyText(`${window.location.origin}/?club=${clubId}&post=${postId}`);
     if (ok) flash('글 링크를 복사했습니다.');
@@ -1101,23 +1126,32 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
   const isSchedulePast = (s: ClubScheduleItem) => (scheduleTimes(s).endsAtMs ?? 0) <= now;
 
   // 1. Pinned Notices / Posts (Always at the very top of the feed)
+  const query = feedQuery.trim().toLowerCase();
+  const hit = (...texts: unknown[]) => !query || texts.some(t => String(t ?? '').toLowerCase().includes(query));
+  const postHit = (p: ClubPostItem) => hit(p.content, p.user_name);
+  const pollHit = (p: ClubPollItem) => hit(p.title, (p as any).description, ...(p.options || []), p.creator_name);
+  const schedHit = (s: ClubScheduleItem) => hit(s.title, s.location, s.event_date, s.creator_name);
+
   const pinnedPosts: ClubPostItem[] = (posts || [])
+    .filter(postHit)
     .filter(p => p.is_pinned === 1)
     .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
   // 2. Ongoing/Active Polls (Sorted by imminent deadline)
   const activePolls: ClubPollItem[] = (polls || [])
+    .filter(pollHit)
     .filter(p => !isPollClosed(p))
     .sort((a, b) => new Date(a.end_date).getTime() - new Date(b.end_date).getTime());
   // Closed or expired polls (Integrated into main feed stream)
-  const closedPolls: ClubPollItem[] = (polls || []).filter(p => isPollClosed(p));
+  const closedPolls: ClubPollItem[] = (polls || []).filter(p => isPollClosed(p) && pollHit(p));
 
   // 3. Ongoing/Upcoming Schedules (Sorted by imminent date)
   const activeSchedules: ClubScheduleItem[] = (schedules || [])
+    .filter(schedHit)
     .filter(s => !isSchedulePast(s))
     .sort((a, b) => getScheduleTimestamp(a) - getScheduleTimestamp(b));
   // Past schedules (Integrated into main feed stream)
-  const pastSchedules: ClubScheduleItem[] = (schedules || []).filter(s => isSchedulePast(s));
+  const pastSchedules: ClubScheduleItem[] = (schedules || []).filter(s => isSchedulePast(s) && schedHit(s));
 
   // 4. Combined Top Active Items (진행 중인 모임과 투표가 상단으로 가되, 마감/일정 임박한 것들이 위에 있게 정렬)
   type TopActiveItem =
@@ -1139,6 +1173,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
 
   // 4. Regular (Unpinned) Posts (Chronological, newest first)
   const regularPosts: ClubPostItem[] = (posts || [])
+    .filter(postHit)
     .filter(p => !p.is_pinned)
     .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
@@ -1292,6 +1327,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                           <span style={{ fontSize: '11px', color: '#94a3b8' }}>
                             {formatThreadsTime(new Date(item.created_at).getTime())}
                           </span>
+                          {isNew(item.created_at, item.user_id) && newBadge}
                           {item.is_pinned === 1 && (
                             <span style={{
                               display: 'inline-flex',
@@ -2825,6 +2861,15 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
           </div>
         )}
 
+        {/* 피드 검색: 글이 많을 때만 */}
+        {(posts.length + polls.length + schedules.length >= 6 || query) && (
+          <div className="feed-search">
+            <Search size={15} />
+            <input type="search" value={feedQuery} onChange={e => setFeedQuery(e.target.value)} placeholder="글·일정·투표 검색" aria-label="피드 검색" />
+            {query && <button type="button" className="icon-btn" onClick={() => setFeedQuery('')} aria-label="검색어 지우기"><X size={15} /></button>}
+          </div>
+        )}
+
         {/* 2. Pinned Notices & Posts */}
         {pinnedPosts.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', width: '100%' }}>
@@ -2875,6 +2920,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                             <Vote size={12} />
                             <span>진행 중인 투표</span>
                           </span>
+                          {isNew(poll.created_at) && newBadge}
                           <span style={{ fontSize: '11px', color: '#64748b' }}>
                             마감: {poll.end_date.replace('T', ' ')}
                           </span>
@@ -3050,6 +3096,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                           <Calendar size={12} />
                           <span>{dday === '오늘' ? '오늘 모임' : dday === '진행 중' ? '진행 중' : dday ? `다가오는 모임 · ${dday}` : '다가오는 모임'}</span>
                         </span>
+                        {isNew(sched.created_at) && <span style={{ marginLeft: 6 }}>{newBadge}</span>}
                         <h3 style={{ fontSize: '16px', fontWeight: '700', color: 'var(--color-text-main)', margin: '4px 0 0', letterSpacing: '-0.02em' }}>
                           {sched.title}
                         </h3>
@@ -3177,7 +3224,11 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
           width: '100%',
           background: '#ffffff'
         }}>
-          {pinnedPosts.length === 0 && feedTimeline.length === 0 ? (
+          {query && pinnedPosts.length === 0 && feedTimeline.length === 0 && topActiveItems.length === 0 ? (
+            <div style={{ padding: '40px 20px', textAlign: 'center', color: 'var(--color-text-muted)', fontSize: '13px' }}>
+              "{feedQuery.trim()}"에 맞는 글이 없습니다.{data?.paginated && data.nextCursor ? ' 아래로 더 불러오면 이전 글에서도 찾습니다.' : ''}
+            </div>
+          ) : !query && pinnedPosts.length === 0 && feedTimeline.length === 0 ? (
             <div style={{
               margin: 'auto',
               textAlign: 'center',
@@ -3491,6 +3542,24 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                   placeholder="비우면 제한 없음"
                 />
               </div>
+
+              {!editingSchedId && (
+                <div>
+                  <label className="form-label">매주 반복</label>
+                  <div className="quick-chips">
+                    {[1, 2, 4, 8].map(n => (
+                      <button key={n} type="button" className={`chip chip-btn ${schedRepeat === n ? 'primary' : ''}`} onClick={() => setSchedRepeat(n)} aria-pressed={schedRepeat === n}>
+                        {n === 1 ? '한 번만' : `${n}주`}
+                      </button>
+                    ))}
+                  </div>
+                  {schedRepeat > 1 && schedDate && (
+                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '6px' }}>
+                      {schedDate}부터 {addDays(schedDate, (schedRepeat - 1) * 7)}까지 매주 {schedRepeat}개를 만듭니다.
+                    </div>
+                  )}
+                </div>
+              )}
 
               <label className="check-row">
                 <input type="checkbox" checked={schedNotify} onChange={(e) => setSchedNotify(e.target.checked)} />

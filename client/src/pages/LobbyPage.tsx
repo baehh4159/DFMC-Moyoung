@@ -461,6 +461,25 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
         )}
       </section>
 
+      {/* 오늘 신청한 모임: 시작까지 남은 시간과 장소를 맨 위에 */}
+      {user && mySchedules.filter(item => ['오늘', '진행 중'].includes(describeEventDate(item.event_date)?.dday || '')).slice(0, 2).map(item => {
+        const left = Number(item.startsAtMs) - Date.now();
+        const status = left <= 0 ? '진행 중' : left < 3600000 ? `${Math.max(1, Math.round(left / 60000))}분 뒤 시작` : `${Math.floor(left / 3600000)}시간 뒤 시작`;
+        const when = describeEventDate(item.event_date);
+        return (
+          <div key={`today-${item.id}`} className="today-card" role="button" tabIndex={0} onClick={() => handleClubScheduleClick(item.club_id, item.id)}>
+            <div className="today-label"><span>오늘 모임</span><span className="today-status">{status}</span></div>
+            <div className="today-title">{item.title}</div>
+            <div className="today-meta">{item.club_name} · {when?.time?.replace(/^\d+월 \d+일 /, '') || item.event_date}{item.location ? ` · ${item.location}` : ''}</div>
+            {mapUrl(item.location) && (
+              <a className="mini-btn" href={mapUrl(item.location)} target="_blank" rel="noreferrer" onClick={e => e.stopPropagation()}>
+                <MapPin size={14} /> 길찾기
+              </a>
+            )}
+          </div>
+        );
+      })}
+
       {/* 4. Church Whole Notice Card */}
       {notice && (
         <div className="notice-card" onClick={() => setNoticeExpanded(!noticeExpanded)} role="button" aria-expanded={noticeExpanded}>
