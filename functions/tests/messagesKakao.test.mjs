@@ -67,6 +67,7 @@ test('manager/member messages and kakao channel',async()=>{
   assert.equal(sent.length,1);
   assert.deepEqual(sent[0].keys,['bot-mem']);
   assert.match(sent[0].data.text,/1만원입니다/);
+  assert.match(sent[0].data.link,/\?club=\d+&msg=me$/);
   // 채널에서 메시지함 → 대화 열기 → 바로 입력해 답장
   assert.match(textOf(await skill('bot-mem','메시지')),/풋살 모영/);
   assert.match(textOf(await skill('bot-mem','대화 1')),/1만원입니다/);

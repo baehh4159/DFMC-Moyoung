@@ -165,3 +165,21 @@ export function sameWeekdayAfter(date: string) {
   const [y, m, d] = date.split('-').map(Number);
   return nextWeekday(new Date(Date.UTC(y, m - 1, d)).getUTCDay());
 }
+
+// "2026-12-12 19:00 ~ 21:00" → 날짜 칸과 D-day 표시용. 형식이 다르면 null.
+export function describeEventDate(text: string) {
+  const m = String(text || '').match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}:\d{2}))?(?:\s*~\s*(\d{1,2}:\d{2}))?/);
+  if (!m) return null;
+  const [, y, mo, d, start, end] = m;
+  const date = new Date(Date.UTC(+y, +mo - 1, +d));
+  const kstToday = new Date(Date.now() + 9 * 3600000);
+  const today = Date.UTC(kstToday.getUTCFullYear(), kstToday.getUTCMonth(), kstToday.getUTCDate());
+  const diff = Math.round((date.getTime() - today) / 86400000);
+  return {
+    month: +mo,
+    day: +d,
+    weekday: WEEKDAYS[date.getUTCDay()],
+    time: start ? `${+mo}월 ${+d}일 ${start}${end ? ` ~ ${end}` : ''}` : `${+mo}월 ${+d}일`,
+    dday: diff < 0 ? '진행 중' : diff === 0 ? '오늘' : `D-${diff}`,
+  };
+}

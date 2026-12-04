@@ -86,7 +86,11 @@ test('my schedules, attendee messages, reminders and kakao attend',async()=>{
   const list=textOf(await skill('bot-62','일정'));
   assert.match(list,/1\. \[등산 모영\] 모임6101 \(3명 · 신청함\)/);
   assert.match(list,/2\. \[찬양 모영\] 모임6104 \(1\/1명\)/);
-  assert.match(textOf(await skill('bot-62','참석 2')),/모집 인원이 찼습니다/);
+  const full=await skill('bot-62','참석 2');
+  assert.match(textOf(full),/모집 인원이 찼습니다[\s\S]*대기 2/);
+  assert.equal(full.data.template.quickReplies[0].messageText,'대기 2');
+  assert.match(textOf(await skill('bot-62','대기 2')),/대기 1번/);
+  assert.match(textOf(await skill('bot-62','대기 취소 2')),/대기를 취소/);
   assert.match(textOf(await skill('bot-62','참석 취소 1')),/참석을 취소했습니다/);
   assert.match(textOf(await skill('bot-62','내 일정')),/신청한 모임이 없습니다/);
   await skill('bot-62','일정');

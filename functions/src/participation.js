@@ -1,5 +1,6 @@
 import { runTransaction } from './adminFirestore.js';
 import { parseMoyoungDate, scheduleTimes } from './dateTime.js';
+import { OUTBOX, outboxEntry } from './kakaoOutbox.js';
 
 // 참석·투표는 회원별 하위 문서에 저장해 한 일정 문서를 두고 경합하지 않는다.
 // club_schedules/{id}/attendance/id_{회원ID}, club_polls/{id}/ballots/id_{회원ID}
@@ -97,18 +98,110 @@ export async function saveParticipation(db, collectionName, docId, clubId, usern
     const record = { ...entry, userId: user.id, userName: user.name, cellName: user.cell_name ?? '', joined_at: new Date().toISOString() };
     const cap = capacityOf(data);
     // 정원이 있으면 트랜잭션으로 인원을 세어 동시에 신청해도 정원을 넘지 않게 한다.
+    // 대기 중이었다면 참석으로 바뀌면서 대기 기록은 지운다.
+    const waiting = ref.collection(WAITLIST).doc(own.id);
     if (cap) await db.runTransaction(async tx => {
       const [mine, all] = await Promise.all([tx.get(own), tx.get(ref.collection(SUB[collectionName]))]);
       if (!mine.exists && all.size >= cap) throw Object.assign(new Error('모집 인원이 찼습니다.'), { status: 409 });
       tx.set(own, record);
+      tx.delete(waiting);
     });
-    else await own.set(record);
+    else {
+      const batch = db.batch();
+      batch.set(own, record);
+      batch.delete(waiting);
+      await batch.commit();
+    }
   }
   else await own.delete();
   // 이전 방식으로 저장된 같은 회원 기록(아이디 키)이 남아 있으면 정리한다.
   const legacyKey = ref.collection(SUB[collectionName]).doc('key_' + username);
   if ((await legacyKey.get()).exists) await legacyKey.delete();
   if (poll) return { message: '투표가 반영되었습니다.' };
+  // 취소로 자리가 나면 대기 순서대로 참석으로 바꾼다.
+  if (!value) await promoteWaitlist(db, docId);
   const attendees = await participantsOf(db, collectionName, docId, { participation_v: PARTICIPATION_V });
   return { message: value ? '참석 신청되었습니다.' : '참석이 취소되었습니다.', is_attending: value, attendees };
+}
+
+// ---------------------------------------------------------------------------
+// 대기 신청: 정원이 찬 일정에 줄을 선다. club_schedules/{id}/waitlist/id_{회원ID}
+// 자리가 나면(참석 취소, 정원 증가) 먼저 신청한 순서대로 참석으로 바뀌고 카카오톡으로 알린다.
+// ---------------------------------------------------------------------------
+export const WAITLIST = 'waitlist';
+
+export async function waitlistOf(db, docId) {
+  const snap = await db.collection('club_schedules').doc(docId).collection(WAITLIST).orderBy('joined_at').get();
+  return snap.docs.map(d => strip(d.data()));
+}
+
+export async function saveWaiting(db, docId, clubId, username, waiting) {
+  if (!username) throw new Error('로그인이 필요합니다.');
+  const ref = db.collection('club_schedules').doc(docId);
+  const [target, profile] = await Promise.all([ref.get(), db.collection('users').doc(username).get()]);
+  if (!target.exists || !profile.exists) throw new Error('대상 또는 회원을 찾을 수 없습니다.');
+  const data = target.data(), user = profile.data();
+  if (user.id == null || typeof user.name !== 'string') throw new Error('회원 정보를 확인해 주세요.');
+  if (Number(data.club_id ?? data.clubId) !== Number(clubId)) throw new Error('다른 모임의 항목입니다.');
+  if (user.role === 'guest' || user.is_guest) throw Object.assign(new Error('게스트는 대기 신청을 할 수 없습니다.'), { status: 403 });
+  const end = scheduleTimes(data).endsAtMs;
+  if (end === null || end <= Date.now() || data.is_closed || data.isClosed) throw new Error('이미 마감되었습니다.');
+  if (typeof waiting !== 'boolean') throw new Error('대기 상태를 확인해 주세요.');
+  if (!migrated(data)) await migrateParticipation(db, 'club_schedules', docId);
+  const key = participantKey({ user_id: user.id });
+  const waitRef = ref.collection(WAITLIST).doc(key);
+  if (waiting) {
+    await db.runTransaction(async tx => {
+      const [mine, all] = await Promise.all([tx.get(ref.collection('attendance').doc(key)), tx.get(ref.collection('attendance'))]);
+      if (mine.exists) throw Object.assign(new Error('이미 참석 신청했습니다.'), { status: 409 });
+      const cap = capacityOf(data);
+      if (!cap || all.size < cap) throw Object.assign(new Error('자리가 있습니다. 참석 신청을 눌러 주세요.'), { status: 409 });
+      tx.set(waitRef, { user_key: username, user_id: user.id, user_name: user.name, user_cell: user.cell_name ?? '',
+        userId: user.id, userName: user.name, cellName: user.cell_name ?? '', club_id: Number(clubId), parent_id: Number(data.id),
+        joined_at: new Date().toISOString() });
+    });
+    // 대기 등록과 동시에 누군가 취소했다면 바로 참석으로 바꾼다.
+    await promoteWaitlist(db, docId);
+  } else await waitRef.delete();
+  const [waitlist, attendees] = await Promise.all([waitlistOf(db, docId), participantsOf(db, 'club_schedules', docId, { participation_v: PARTICIPATION_V })]);
+  const position = waitlist.findIndex(entry => Number(entry.user_id) === Number(user.id)) + 1;
+  const promoted = waiting && attendees.some(entry => Number(entry.user_id) === Number(user.id));
+  return {
+    message: promoted ? '자리가 나서 바로 참석 신청되었습니다.' : waiting ? `대기 ${position}번으로 신청했습니다. 자리가 나면 자동으로 참석 처리됩니다.` : '대기를 취소했습니다.',
+    is_waiting: position > 0, is_attending: promoted, waitlist, attendees,
+  };
+}
+
+// 빈자리만큼 대기자를 참석으로 옮긴다. 정원이 없어졌으면 모두 옮긴다. 옮긴 사람에게는 카카오톡으로 알린다.
+export async function promoteWaitlist(db, docId) {
+  const ref = db.collection('club_schedules').doc(docId);
+  const moved = await db.runTransaction(async tx => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) return null;
+    const data = snap.data();
+    const end = scheduleTimes(data).endsAtMs;
+    if (end === null || end <= Date.now() || data.is_closed || data.isClosed) return null;
+    const [attending, waiting] = await Promise.all([tx.get(ref.collection('attendance')), tx.get(ref.collection(WAITLIST).orderBy('joined_at').limit(100))]);
+    if (waiting.empty) return null;
+    const cap = capacityOf(data);
+    const free = cap ? cap - attending.size : waiting.size;
+    if (free <= 0) return null;
+    const now = new Date().toISOString();
+    const list = waiting.docs.slice(0, free);
+    list.forEach(d => {
+      tx.set(ref.collection('attendance').doc(d.id), { ...d.data(), joined_at: now, from_waitlist: true });
+      tx.delete(d.ref);
+    });
+    return { data, entries: list.map(d => d.data()) };
+  });
+  if (!moved) return [];
+  const ids = moved.entries.map(entry => Number(entry.user_id ?? entry.userId)).filter(Number.isFinite);
+  if (ids.length) {
+    const s = moved.data;
+    await db.collection(OUTBOX).add(outboxEntry({
+      type: 'schedule', action: 'promoted', club_id: Number(s.club_id ?? s.clubId), schedule_id: Number(s.id),
+      title: s.title ?? '', event_date: s.event_date ?? '', location: s.location ?? '', fee_info: s.fee_info ?? '', attendee_ids: ids,
+    }));
+  }
+  return moved.entries;
 }

@@ -7,8 +7,9 @@ import {
   Eye, Save, Trash2, Plus, ArrowLeft, RefreshCw,
   X, Search, Users, UserCheck, UserX, Megaphone, Sliders, Shield,
   ChevronDown, ChevronUp, Sparkles, ChevronRight, Target, Check, Edit2,
-  ToggleLeft, ToggleRight, UserPlus, Heart, BarChart3
+  ToggleLeft, ToggleRight, UserPlus, Heart, BarChart3, Download
 } from 'lucide-react';
+import { downloadCsv } from '../utils/csv';
 
 interface HeadAdminPageProps {
   user: User | null;
@@ -881,6 +882,26 @@ export const HeadAdminPage: React.FC<HeadAdminPageProps> = ({ user, onBackToLobb
                   셀을 클릭하면 해당 셀에 소속된 셀원 명단이 펼쳐집니다.
                 </p>
               </div>
+              <div style={{ display: 'flex', gap: '6px' }}>
+              {/* 셀별 명단 내려받기. 로그인에 쓰이는 아이디는 넣지 않는다. */}
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                disabled={!members.length}
+                onClick={() => {
+                  const roleName: Record<string, string> = { head_admin: '전체 관리자', media_admin: '미디어 관리자', server_admin: '서버 관리자', member: '성도' };
+                  const rows = [...members]
+                    .sort((a, b) => (a.cell_name || '').localeCompare(b.cell_name || '', 'ko') || a.name.localeCompare(b.name, 'ko'))
+                    .map(m => [m.cell_name || '', m.name, roleName[m.role || 'member'] || '성도',
+                      clubs.filter(c => (c.manager_ids || (c as any).managerIds || []).map(String).includes(String(m.id))).map(c => c.name).join(' / ')]);
+                  downloadCsv(`모영_성도명단_${new Date().toISOString().slice(0, 10)}.csv`, ['셀', '이름', '권한', '총무 모영'], rows);
+                }}
+                style={{ fontSize: '12px', fontWeight: '700', padding: '6px 12px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                title="셀·이름·권한·총무 모영을 엑셀용 파일로 받습니다"
+              >
+                <Download size={14} />
+                <span>명단 받기</span>
+              </button>
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
@@ -900,6 +921,7 @@ export const HeadAdminPage: React.FC<HeadAdminPageProps> = ({ user, onBackToLobb
                 <Plus size={14} />
                 <span>신규 셀</span>
               </button>
+              </div>
             </div>
 
             {cellsLoading && cells.length === 0 ? (

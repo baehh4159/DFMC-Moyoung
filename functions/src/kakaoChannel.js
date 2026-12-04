@@ -3,7 +3,7 @@ import { OUTBOX } from './kakaoOutbox.js';
 import { listThreads, readThread, sendMessage, managesClub } from './messages.js';
 import { limitRequests } from './legacyAuth.js';
 import { upcomingSchedules, attendingIds, mySchedules } from './mySchedules.js';
-import { saveParticipation, participantsOf } from './participation.js';
+import { saveParticipation, participantsOf, saveWaiting } from './participation.js';
 import { dayLabel } from './kakaoReminders.js';
 
 // 카카오톡 채널 연동.
@@ -89,6 +89,7 @@ const HELP = [
   '· 문의: 모영 총무에게 문의하기',
   '· 일정: 다가오는 모임 보기',
   '· 참석 1 / 참석 취소 1: 목록 번호로 신청·취소',
+  '· 대기 1 / 대기 취소 1: 정원이 찬 모임 대기',
   '· 내 일정: 신청한 모임 보기',
   '· 알림 끄기 / 알림 켜기',
   '· 연결 해제',
@@ -167,7 +168,8 @@ async function upcoming(db, linkRef, user) {
     const s = entry.item, count = `${counts[i]}${s.max_attendees ? `/${s.max_attendees}` : ''}명`;
     return scheduleLine(s, i, ` (${count}${mine.has(entry.doc.id) ? ' · 신청함' : ''})`);
   });
-  const replies = list.map((entry, i) => mine.has(entry.doc.id) ? `참석 취소 ${i + 1}` : `참석 ${i + 1}`);
+  const full = (entry, i) => entry.item.max_attendees && counts[i] >= Number(entry.item.max_attendees);
+  const replies = list.map((entry, i) => mine.has(entry.doc.id) ? `참석 취소 ${i + 1}` : full(entry, i) ? `대기 ${i + 1}` : `참석 ${i + 1}`);
   return skillText(['다가오는 모임', ...lines, '', '"참석 1"처럼 번호를 보내면 신청됩니다.'].join('\n'), [...replies, '내 일정']);
 }
 
@@ -189,7 +191,20 @@ async function attend(db, link, user, index, value) {
     const count = `${result.attendees?.length ?? 0}${s.max_attendees ? `/${s.max_attendees}` : ''}명`;
     return skillText(`${value ? '참석 신청했습니다' : '참석을 취소했습니다'}.\n${s.title ?? ''}\n${s.event_date ?? ''}\n현재 ${count}`, ['내 일정', '일정']);
   } catch (error) {
-    // 참석 저장의 오류 문구(마감, 정원 초과 등)는 그대로 보여 준다.
+    // 참석 저장의 오류 문구(마감, 정원 초과 등)는 그대로 보여 준다. 정원이 찼으면 대기를 권한다.
+    if (error?.status === 409 && value) return skillText(`${error.message} "대기 ${index}"를 보내면 자리가 날 때 자동으로 신청됩니다.`, [`대기 ${index}`, '일정']);
+    if (/[가-힣]/.test(String(error?.message))) return skillText(error.message, ['일정', '내 일정']);
+    throw error;
+  }
+}
+
+async function waitFor(db, link, user, index, value) {
+  const target = (link.last_schedules || [])[index - 1];
+  if (!target) return skillText('모임 번호를 찾을 수 없습니다. "일정"을 다시 눌러 주세요.', ['일정', '내 일정']);
+  try {
+    const result = await saveWaiting(db, `sched_${target.schedule_id}`, target.club_id, user.username, value);
+    return skillText(result.message, result.is_attending ? ['내 일정', '일정'] : value ? [`대기 취소 ${index}`, '일정'] : ['일정']);
+  } catch (error) {
     if (/[가-힣]/.test(String(error?.message))) return skillText(error.message, ['일정', '내 일정']);
     throw error;
   }
@@ -271,6 +286,8 @@ async function converse(db, request, config, botUserKey, plusfriendUserKey) {
   if (['내 일정', '내일정', '신청한 모임', '내 모임'].includes(said)) return await myList(db, linkDoc.ref, user);
   const attendMatch = said.match(/^(참석 취소|취소|참석)\s?(\d)$/);
   if (attendMatch) return await attend(db, link, user, Number(attendMatch[2]), attendMatch[1] === '참석');
+  const waitMatch = said.match(/^(대기 취소|대기)\s?(\d)$/);
+  if (waitMatch) return await waitFor(db, link, user, Number(waitMatch[2]), waitMatch[1] === '대기');
   if (said === '알림 끄기' || said === '알림 켜기') {
     const on = said === '알림 켜기';
     await linkDoc.ref.update({ notify_schedules: on, notify_messages: on });
@@ -326,7 +343,7 @@ async function linksByUserIds(db, ids, flag) {
 function scheduleNotice(item, club, config) {
   const name = club?.name ?? '모영';
   const title = { created: `[${name}] 새 모임`, updated: `[${name}] 모임 변경`, cancelled: `[${name}] 모임 취소`,
-    reminder: `[${name}] ${dayLabel(item.starts_at_ms)} 모임` }[item.action] ?? `[${name}] 모임 안내`;
+    reminder: `[${name}] ${dayLabel(item.starts_at_ms)} 모임`, promoted: `[${name}] 참석 확정` }[item.action] ?? `[${name}] 모임 안내`;
   const lines = [item.title, `일시: ${item.event_date}`];
   if (item.location) lines.push(`장소: ${item.location}`);
   if (item.fee_info) lines.push(`회비: ${item.fee_info}`);
@@ -334,6 +351,7 @@ function scheduleNotice(item, club, config) {
   if (item.action === 'updated' && item.changes?.length) lines.push(`변경: ${item.changes.join(', ')}`);
   if (item.action === 'cancelled') lines.push('신청하신 모임이 취소되었습니다.');
   if (item.action === 'reminder') lines.push('신청하신 모임을 잊지 마세요. 못 오시면 "내 일정"에서 취소해 주세요.');
+  if (item.action === 'promoted') lines.push('대기하신 모임에 자리가 나서 참석으로 신청되었습니다. 못 오시면 취소해 주세요.');
   // 취소된 일정은 카드가 없으므로 모영 화면으로, 나머지는 그 일정 카드로 바로 연다.
   const focus = item.action !== 'cancelled' && item.schedule_id ? `&schedule=${item.schedule_id}` : '';
   return { title, text: cut(lines.join('\n'), 380), link: `${siteOf(config)}/?club=${item.club_id}${focus}` };
@@ -354,8 +372,8 @@ export async function deliverOutbox(db, id, { send, config = {} }) {
     const club = (await db.collection('clubs').doc(String(item.club_id)).get()).data();
     let links = [], data;
     if (item.type === 'schedule') {
-      // 취소·리마인더는 참석 신청자에게만, 등록·변경은 모임 알림을 켠 모두에게.
-      links = item.action === 'cancelled' || item.action === 'reminder'
+      // 취소·리마인더·대기 승격은 해당 신청자에게만, 등록·변경은 모임 알림을 켠 모두에게.
+      links = ['cancelled', 'reminder', 'promoted'].includes(item.action)
         ? await linksByUserIds(db, item.attendee_ids || [], 'notify_schedules')
         : (await db.collection(LINKS).where('notify_schedules', '==', true).get()).docs;
       data = scheduleNotice(item, club, config);
@@ -365,7 +383,7 @@ export async function deliverOutbox(db, id, { send, config = {} }) {
       links = await linksByUserIds(db, ids, 'notify_messages');
       const from = toMember ? `${item.sender_name}(총무)` : `${item.sender_name}${item.sender_cell ? `(${item.sender_cell})` : ''}`;
       data = { title: toMember ? `[${club?.name ?? '모영'}] 총무 메시지` : `[${club?.name ?? '모영'}] 새 문의`,
-        text: cut(`${from}: ${item.content ?? ''}\n\n이 대화방에 바로 입력하면 답장됩니다(30분).`, 380), link: `${siteOf(config)}/?club=${item.club_id}` };
+        text: cut(`${from}: ${item.content ?? ''}\n\n이 대화방에 바로 입력하면 답장됩니다(30분).`, 380), link: `${siteOf(config)}/?club=${item.club_id}&msg=${toMember ? 'me' : item.member_id}` };
       // 알림을 받은 사람이 곧바로 답장할 수 있게 대화 대상을 맞춘다.
       const until = Date.now() + REPLY_MS;
       await Promise.all(links.map(d => d.ref.update({ reply_to: { club_id: Number(item.club_id), member_id: Number(item.member_id),

@@ -3,6 +3,7 @@ import { User } from '../types';
 import { X, Check, RefreshCw, AlertCircle } from 'lucide-react';
 import { KakaoSettings } from './KakaoSettings';
 import { FontScale, getFontScale, setFontScale } from '../utils/fontScale';
+import { canPromptInstall, isInAppBrowser, isIos, isStandalone, onInstallChange, promptInstall } from '../utils/installApp';
 
 interface MyInfoModalProps {
   user: User;
@@ -303,6 +304,8 @@ export const MyInfoModal: React.FC<MyInfoModalProps> = ({
               ))}
             </div>
           </div>
+
+          <InstallRow />
         </div>
 
         {/* Change Cell Form (수기 직접 작성) */}
@@ -389,6 +392,36 @@ export const MyInfoModal: React.FC<MyInfoModalProps> = ({
           )}
         </div>
       </div>
+    </div>
+  );
+};
+
+// 홈 화면에 추가: 이미 앱으로 열었으면 숨긴다.
+const InstallRow: React.FC = () => {
+  const [, refresh] = useState(0);
+  const [note, setNote] = useState('');
+  useEffect(() => onInstallChange(() => refresh(n => n + 1)), []);
+  if (isStandalone()) return null;
+  const guide = isInAppBrowser()
+    ? '카카오톡 등 앱 안 브라우저에서는 추가할 수 없습니다. 오른쪽 위 메뉴에서 "다른 브라우저로 열기" 후 추가해 주세요.'
+    : isIos()
+      ? 'Safari 아래쪽 공유 버튼을 누른 뒤 "홈 화면에 추가"를 선택해 주세요.'
+      : '브라우저 메뉴에서 "홈 화면에 추가" 또는 "앱 설치"를 선택해 주세요.';
+  const install = async () => {
+    const result = await promptInstall();
+    setNote(result === 'accepted' ? '홈 화면에 추가했습니다.' : result === 'unavailable' ? guide : '');
+  };
+  return (
+    <div style={{ marginTop: 16 }}>
+      <div className="form-label" style={{ marginBottom: 6 }}>홈 화면에 추가</div>
+      {canPromptInstall() ? (
+        <button type="button" className="btn btn-secondary" style={{ width: '100%' }} onClick={() => void install()}>
+          앱처럼 홈 화면에 추가
+        </button>
+      ) : (
+        <p style={{ fontSize: 12.5, color: 'var(--color-text-muted)', lineHeight: 1.5, margin: 0 }}>{guide}</p>
+      )}
+      {note && <p style={{ fontSize: 12.5, color: 'var(--color-text-muted)', marginTop: 6 }}>{note}</p>}
     </div>
   );
 };

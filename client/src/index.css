@@ -996,6 +996,11 @@ body {
 .attend-btn.on { background: var(--color-card-subtle); color: var(--color-text-sub); }
 .attend-btn.full { background: var(--color-card-subtle); color: var(--color-text-light); cursor: default; }
 .attend-btn:disabled { opacity: 0.6; }
+.attend-btn.wait { background: #fff4e0; color: #9a5b00; }
+.attend-btn.wait:hover { background: #ffe9c2; }
+.attend-btn.waiting { background: #fff4e0; color: #9a5b00; box-shadow: inset 0 0 0 1px #f5c46b; }
+.waitlist-line { font-size: 11.5px; color: var(--color-text-muted); margin-top: 6px; }
+.waitlist-line b { color: #9a5b00; font-weight: 700; }
 
 .auth-card { background: #fff; border-radius: 22px; padding: 24px 22px 20px; width: 100%; max-width: 360px; position: relative; box-shadow: var(--shadow-xl); }
 .auth-card h3 { font-size: 20px; font-weight: 800; color: var(--color-text-main); letter-spacing: -0.02em; }

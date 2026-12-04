@@ -201,6 +201,14 @@ export function App() {
   const messagesOpenRef = useRef(false);
   messagesOpenRef.current = Boolean(messagesOpen);
 
+  // 카카오톡 메시지 알림 링크(?club=모영&msg=회원ID 또는 me)로 들어오면 그 대화방을 바로 연다.
+  // 주소는 첫 화면에서 다시 쓰이므로 처음 값을 기억해 두었다가 로그인 확인 뒤 한 번만 연다.
+  const pendingThread = useRef((() => {
+    const params = new URLSearchParams(window.location.search);
+    const club = Number(params.get('club')), msg = params.get('msg');
+    return club && msg ? { clubId: club, memberId: msg === 'me' ? null : Number(msg) } : null;
+  })());
+
   // 탭 제목에 안 읽은 메시지 수를 붙인다.
   useEffect(() => {
     const base = document.title.replace(/^\(\d+\+?\)\s*/, '');
@@ -223,6 +231,14 @@ export function App() {
 
   // 안 읽은 메시지 수. 앱으로 돌아올 때와 1분마다 조용히 확인한다(게스트 제외).
   const canMessage = Boolean(user && user.role !== 'guest' && !user.is_guest);
+  useEffect(() => {
+    const target = pendingThread.current;
+    if (!canMessage || !target) return;
+    pendingThread.current = null;
+    setMessagesOpen(target.memberId && Number.isFinite(target.memberId) && target.memberId !== Number(user?.id)
+      ? { clubId: target.clubId, member: { id: target.memberId, name: '' } }
+      : { clubId: target.clubId });
+  }, [canMessage, user?.id]);
   useEffect(() => {
     if (!canMessage) { setUnread(0); return; }
     const check = () => {

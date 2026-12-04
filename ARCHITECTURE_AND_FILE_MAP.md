@@ -231,3 +231,10 @@ functions/src/localBackfill.js가 기존 피드/홈 후처리를 재사용하고
 - 컬렉션: `club_threads`(+`messages`), `kakao_links/{아이디}`, `_kakaoLinkCodes`, `_kakaoOutbox`. 모두 서버 전용이며 Rules는 그대로 전부 거부다.
 - 화면: `client/src/components/MessagesSheet.tsx`, `KakaoSettings.tsx`, `Header.tsx`(메시지·아바타 메뉴), `pages/LobbyPage.tsx`·`ClubDetailPage.tsx`(새 스타일, 일정 수정·알림 선택). 공통 스타일은 `client/src/index.css`.
 - Secret: `MOYOUNG_KAKAO_CONFIG`(JSON). 없으면 `api` 배포가 실패하므로 `{}`라도 먼저 만든다.
+
+## 2026-12-04 편의 기능 (미배포)
+
+- 서버: `functions/src/mySchedules.js`(다가오는 일정·내 신청 일정, `GET /api/me/schedules`), `kakaoReminders.js`(+`kakaoTriggers.js`의 `remindKakaoSchedules`, `_kakaoReminders`), `participation.js`(대기 `waitlist` 하위 컬렉션, `saveWaiting`, `promoteWaitlist`), `messages.js`의 `messageAttendees`(`POST /api/clubs/:id/schedules/:sid/message`). `legacyApi.ts`는 모영 상세 일정에 `waitlist`·`my_waitlist_position`, 홈 일정에 `waitlist_count`·`my_waitlist_position`을 붙인다(정원이 찬 일정만 읽음). `POST /api/clubs/:id/schedules/:sid/waitlist`.
+- 화면: `client/src/components/ScheduleActions.tsx`(캘린더·지도·공유·총무 메뉴), `utils/scheduleTools.ts`(날짜·캘린더·공유·D-day), `utils/linkify.tsx`, `utils/fontScale.ts`, `utils/installApp.ts`(홈 화면에 추가), `utils/csv.ts`(관리자 명단 받기). 딥링크: `ClubDetailPage`가 `?schedule=`·`?post=`를, `App`이 `?msg=`를 첫 렌더에서 기억해 처리한다(주소는 곧 정리됨).
+- PWA: `client/public/manifest.webmanifest`, `client/public/icons/*`. 서비스 워커 없음.
+- 테스트: `functions/tests/convenience.test.mjs`, `waitlist.test.mjs`.

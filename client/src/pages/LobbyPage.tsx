@@ -7,7 +7,7 @@ import { PopupModal } from '../components/PopupModal';
 import { CellUpdateModal } from '../components/CellUpdateModal';
 import { SignupConsent, FULL_CONSENTS } from '../components/SignupConsent';
 import { Megaphone, Users, Calendar, Clock, MapPin, ChevronRight, ChevronDown, ChevronUp, Sparkles, Check, X, User as UserIcon, RefreshCw, Wallet, Star, Search } from 'lucide-react';
-import { mapUrl } from '../utils/scheduleTools';
+import { mapUrl, describeEventDate } from '../utils/scheduleTools';
 import { MySchedule } from '../types';
 
 interface LobbyPageProps {
@@ -139,6 +139,9 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
+      // 취소하면 대기자가 자동으로 들어올 수 있어 서버 인원으로 맞춘다.
+      if (Array.isArray(data.attendees)) setSchedules(prev => prev.map(s => s.id === sched.id ? { ...s, attendees_count: data.attendees.length,
+        ...(willAttend ? {} : { waitlist_count: Math.max(0, (s.waitlist_count || 0) - Math.max(0, data.attendees.length - (s.attendees_count))) }) } : s));
       flashToast(data.message || (willAttend ? '참석 신청했습니다.' : '참석이 취소되었습니다.'));
       loadMySchedules();
     } catch (err: any) {
@@ -152,6 +155,37 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
         };
       }));
       flashToast(err.message || '참석 처리에 실패했습니다.');
+    } finally {
+      setLoadingAttendId(null);
+    }
+  };
+
+  // 정원이 찬 모임 대기 신청·취소(회원만). 자리가 나면 서버가 순서대로 참석 처리한다.
+  const handleToggleLobbyWait = async (sched: ScheduleHighlight) => {
+    if (loadingAttendId !== null) return;
+    const token = accountCache.getItem('dfmc_token');
+    const waiting = !sched.my_waitlist_position;
+    const before = sched;
+    setLoadingAttendId(sched.id);
+    setSchedules(prev => prev.map(s => s.id === sched.id ? { ...s, my_waitlist_position: waiting ? (s.waitlist_count || 0) + 1 : 0,
+      waitlist_count: Math.max(0, (s.waitlist_count || 0) + (waiting ? 1 : -1)) } : s));
+    try {
+      const res = await fetch(`/api/clubs/${sched.club_id}/schedules/${sched.id}/waitlist`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify({ waiting })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      const list = Array.isArray(data.waitlist) ? data.waitlist : [];
+      const position = list.findIndex((w: any) => String(w.user_id ?? w.userId) === String(user?.id)) + 1;
+      setSchedules(prev => prev.map(s => s.id === sched.id ? { ...s, my_waitlist_position: position, waitlist_count: list.length,
+        is_attending: Boolean(data.is_attending), attendees_count: Array.isArray(data.attendees) ? data.attendees.length : s.attendees_count } : s));
+      flashToast(data.message);
+      if (data.is_attending) loadMySchedules();
+    } catch (err: any) {
+      setSchedules(prev => prev.map(s => s.id === sched.id ? before : s));
+      flashToast(err.message || '대기 신청에 실패했습니다.');
     } finally {
       setLoadingAttendId(null);
     }
@@ -482,6 +516,8 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
 
           {schedules.map((sched, idx) => {
             const isFull = !sched.is_attending && Boolean(sched.max_attendees) && sched.attendees_count >= Number(sched.max_attendees);
+            // 게스트·비로그인은 대기할 수 없다.
+            const canWait = isFull && Boolean(user) && user?.role !== 'guest' && !user?.is_guest;
             const when = describeEventDate(sched.event_date);
             return (
               <div key={sched.id} className={`event-card ${idx === 0 ? 'soon' : ''}`}>
@@ -515,19 +551,22 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
                     <span className="event-count">
                       <Users size={13} style={{ verticalAlign: '-2px', marginRight: 4 }} />
                       {sched.attendees_count}{sched.max_attendees ? ` / ${sched.max_attendees}` : ''}명 신청
+                      {isFull && Boolean(sched.waitlist_count) && ` · 대기 ${sched.waitlist_count}`}
                     </span>
                     <button
                       type="button"
-                      disabled={loadingAttendId === sched.id || isFull}
+                      disabled={loadingAttendId === sched.id || (isFull && !canWait)}
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleAttendButtonClick(sched);
+                        if (canWait) handleToggleLobbyWait(sched);
+                        else handleAttendButtonClick(sched);
                       }}
-                      className={`attend-btn ${sched.is_attending ? 'on' : isFull ? 'full' : ''}`}
+                      className={`attend-btn ${sched.is_attending ? 'on' : canWait ? (sched.my_waitlist_position ? 'waiting' : 'wait') : isFull ? 'full' : ''}`}
                     >
                       {loadingAttendId === sched.id ? '처리 중...' : sched.is_attending ? (
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><Check size={14} />참석 취소</span>
-                      ) : isFull ? '모집 마감' : '참석 신청'}
+                      ) : canWait ? (sched.my_waitlist_position ? `대기 ${sched.my_waitlist_position}번 · 취소` : '대기 신청')
+                        : isFull ? '모집 마감' : '참석 신청'}
                     </button>
                   </div>
                 </div>
@@ -745,21 +784,3 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
   );
 };
 
-// "2026-12-12 19:00 ~ 21:00" → 날짜 칸과 D-day 표시용. 형식이 다르면 null.
-const WEEKDAYS = ['일', '월', '화', '수', '목', '금', '토'];
-function describeEventDate(text: string) {
-  const m = String(text || '').match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}:\d{2}))?(?:\s*~\s*(\d{1,2}:\d{2}))?/);
-  if (!m) return null;
-  const [, y, mo, d, start, end] = m;
-  const date = new Date(Date.UTC(+y, +mo - 1, +d));
-  const kstToday = new Date(Date.now() + 9 * 3600000);
-  const today = Date.UTC(kstToday.getUTCFullYear(), kstToday.getUTCMonth(), kstToday.getUTCDate());
-  const diff = Math.round((date.getTime() - today) / 86400000);
-  return {
-    month: +mo,
-    day: +d,
-    weekday: WEEKDAYS[date.getUTCDay()],
-    time: start ? `${+mo}월 ${+d}일 ${start}${end ? ` ~ ${end}` : ''}` : `${+mo}월 ${+d}일`,
-    dday: diff < 0 ? '진행 중' : diff === 0 ? '오늘' : `D-${diff}`,
-  };
-}

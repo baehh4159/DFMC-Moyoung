@@ -8,12 +8,12 @@ import {
   ArrowLeft, Edit3, Image as ImageIcon, X, Trash2,
   Send, CornerDownRight, Heart, Handshake,
   Pin, PinOff, MoreVertical, MessageCircle, Calendar, Vote,
-  Clock, MapPin, DollarSign, Wallet, Plus, Check, Eye, BarChart3, Loader2, RefreshCw
+  Clock, MapPin, DollarSign, Wallet, Plus, Check, Eye, BarChart3, Loader2, RefreshCw, Link2
 } from 'lucide-react';
 import { ClubAnalyticsModal } from '../components/ClubAnalyticsModal';
 import { ScheduleActions } from '../components/ScheduleActions';
 import { linkify } from '../utils/linkify';
-import { sameWeekdayAfter, todayKst, addDays, nextWeekday } from '../utils/scheduleTools';
+import { sameWeekdayAfter, todayKst, addDays, nextWeekday, copyText, describeEventDate, friendlyDate } from '../utils/scheduleTools';
 
 interface ClubDetailPageProps {
   clubId: number;
@@ -90,6 +90,9 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
     return fromUrl || fromHome;
   })());
   const [highlightSchedId, setHighlightSchedId] = useState<number | null>(null);
+  // 게시글 링크(?post=)도 같은 방식으로 찾아가 강조한다.
+  const focusPostRef = useRef<string | null>(new URLSearchParams(window.location.search).get('post'));
+  const [highlightPostId, setHighlightPostId] = useState<number | null>(null);
 
   // Feed Post Creation & Explorer File Upload
   const [postContent, setPostContent] = useState('');
@@ -983,9 +986,35 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
     try {
       const res = await fetch('/api/clubs/' + clubId + '/schedules/' + scheduleId + '/attend', {method:'POST', headers:{Authorization:'Bearer ' + token,'Content-Type':'application/json'}, body:JSON.stringify({attending})});
       const result = await res.json(); if(!res.ok) throw new Error(result.error);
-      setData(prev => prev ? {...prev,schedules:prev.schedules.map(s=>s.id===scheduleId?{...s,attendees:result.attendees,is_attending:result.is_attending}:s)} : prev);
+      // 취소로 대기자가 참석으로 바뀌었으면 대기 명단에서 뺀다.
+      setData(prev => prev ? {...prev,schedules:prev.schedules.map(s=>s.id===scheduleId?{...s,attendees:result.attendees,is_attending:result.is_attending,
+        ...(s.waitlist ? {waitlist:s.waitlist.filter(w=>!(result.attendees||[]).some((a:any)=>String(a.user_id ?? a.userId)===String(w.user_id)))} : {})}:s)} : prev);
     } catch(error:any) { setData(prev=>prev?{...prev,schedules:prev.schedules.map(s=>s.id===scheduleId?before:s)}:prev);flashErr(error.message); }
     finally { setAttendingScheduleId(null); }
+  };
+
+  // 정원이 찬 일정의 대기 신청·취소. 자리가 나면 서버가 순서대로 참석으로 바꾸고 카카오톡으로 알린다.
+  const handleToggleWaiting = async (scheduleId: number) => {
+    if (attendingScheduleId !== null) return;
+    const before = data?.schedules.find(s => s.id === scheduleId);
+    if (!before) return;
+    const waiting = !before.my_waitlist_position;
+    const list = (before.waitlist || []).filter(w => !samePerson(w, user));
+    const optimistic = waiting ? [...list, { user_id: user.id, user_name: user.name, user_cell: user.cell_name }] : list;
+    setAttendingScheduleId(scheduleId);
+    setData(prev => prev ? {...prev, schedules: prev.schedules.map(s => s.id === scheduleId ? {...s, waitlist: optimistic, my_waitlist_position: waiting ? optimistic.length : 0} : s)} : prev);
+    try {
+      const res = await fetch(`/api/clubs/${clubId}/schedules/${scheduleId}/waitlist`, {method:'POST', headers:{Authorization:'Bearer ' + token,'Content-Type':'application/json'}, body:JSON.stringify({waiting})});
+      const result = await res.json(); if (!res.ok) throw new Error(result.error);
+      const waitlist = (result.waitlist || []).map((w: any) => ({ user_id: w.user_id ?? w.userId, user_name: w.user_name ?? w.userName, user_cell: w.user_cell ?? w.cellName ?? '' }));
+      const position = waitlist.findIndex((w: any) => samePerson(w, user)) + 1;
+      setData(prev => prev ? {...prev, schedules: prev.schedules.map(s => s.id === scheduleId ? {...s, waitlist, my_waitlist_position: position,
+        attendees: result.attendees ?? s.attendees, is_attending: Boolean(result.is_attending)} : s)} : prev);
+      flash(result.message);
+    } catch (error: any) {
+      setData(prev => prev ? {...prev, schedules: prev.schedules.map(s => s.id === scheduleId ? before : s)} : prev);
+      flashErr(error.message);
+    } finally { setAttendingScheduleId(null); }
   };
 
   // Delete Schedule Handler
@@ -1026,18 +1055,28 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
     .filter((v, i, list) => v && v !== '미정' && list.indexOf(v) === i)
     .slice(0, 8);
 
-  // ?schedule= 로 들어온 일정 카드로 한 번 스크롤하고 잠깐 강조한다.
+  // ?schedule= / ?post= 로 들어온 카드로 한 번 스크롤하고 잠깐 강조한다.
   useEffect(() => {
-    const target = focusScheduleRef.current;
-    if (!target || !data) return;
-    const el = document.getElementById(`sched-${target}`);
+    if (!data) return;
+    const [ref, prefix, setHighlight] = focusScheduleRef.current
+      ? [focusScheduleRef, 'sched', setHighlightSchedId] as const
+      : [focusPostRef, 'post', setHighlightPostId] as const;
+    const target = ref.current;
+    if (!target) return;
+    const el = document.getElementById(`${prefix}-${target}`);
     if (!el) return;
-    focusScheduleRef.current = null;
+    ref.current = null;
     el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    setHighlightSchedId(Number(target));
-    const timer = window.setTimeout(() => setHighlightSchedId(null), 2400);
+    setHighlight(Number(target));
+    const timer = window.setTimeout(() => setHighlight(null), 2400);
     return () => window.clearTimeout(timer);
   }, [data]);
+
+  const copyPostLink = async (postId: number) => {
+    const ok = await copyText(`${window.location.origin}/?club=${clubId}&post=${postId}`);
+    if (ok) flash('글 링크를 복사했습니다.');
+    else flashErr('복사하지 못했습니다.');
+  };
 
   // 참석자 이름을 누르면 총무가 그 성도와 1:1 대화를 연다(본인·다른 총무 제외).
   const attendeeChip = (a: any, idx: number) => {
@@ -1204,6 +1243,8 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
               return (
                 <article
                   key={item.id}
+                  id={`post-${item.id}`}
+                  className={highlightPostId === item.id ? 'flash-highlight' : undefined}
                   style={{
                     display: 'flex',
                     flexDirection: 'column',
@@ -1270,8 +1311,9 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                           )}
                         </div>
 
-                        {/* Kebab Action Menu */}
-                        {(canPin || canEdit || canDelete) && (
+                        {/* Kebab Action Menu (링크 복사는 모두에게) */}
+                        {(
+
                           <div style={{ position: 'relative' }}>
                             <button
                               type="button"
@@ -1313,6 +1355,32 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                                   gap: '2px'
                                 }}
                               >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveMenuId(null);
+                                    void copyPostLink(item.id);
+                                  }}
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '8px',
+                                    padding: '7px 10px',
+                                    fontSize: '12px',
+                                    fontWeight: '600',
+                                    color: '#334155',
+                                    background: 'none',
+                                    border: 'none',
+                                    borderRadius: '6px',
+                                    cursor: 'pointer',
+                                    textAlign: 'left',
+                                    width: '100%'
+                                  }}
+                                >
+                                  <Link2 size={13} color="#64748b" />
+                                  <span>링크 복사</span>
+                                </button>
+
                                 {canPin && (
                                   <button
                                     type="button"
@@ -2944,8 +3012,9 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                 const isAttending = attendees.some((a: any) => 
                   samePerson(a, user)
                 );
-                // 정원이 차면 참석하지 않은 회원은 버튼을 누를 수 없다. 서버도 초과 신청을 거부한다.
+                // 정원이 차면 참석하지 않은 회원은 대기 신청으로 바뀐다. 서버도 초과 신청을 거부한다.
                 const isFull = !isAttending && Boolean(sched.max_attendees) && attendees.length >= Number(sched.max_attendees);
+                const dday = describeEventDate(sched.event_date)?.dday;
 
                 return (
                   <div
@@ -2979,7 +3048,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                           marginBottom: '4px'
                         }}>
                           <Calendar size={12} />
-                          <span>다가오는 모임</span>
+                          <span>{dday === '오늘' ? '오늘 모임' : dday === '진행 중' ? '진행 중' : dday ? `다가오는 모임 · ${dday}` : '다가오는 모임'}</span>
                         </span>
                         <h3 style={{ fontSize: '16px', fontWeight: '700', color: 'var(--color-text-main)', margin: '4px 0 0', letterSpacing: '-0.02em' }}>
                           {sched.title}
@@ -2989,11 +3058,11 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                       <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
                         <button
                           type="button"
-                          onClick={() => handleToggleAttendance(sched.id)}
-                          aria-disabled={isFull}
-                          className={`attend-btn ${isAttending ? 'on' : isFull ? 'full' : ''}`}
-                          style={{ display: 'flex', alignItems: 'center', gap: '4px', cursor: isFull ? 'not-allowed' : 'pointer' }}
-                          disabled={attendingScheduleId === sched.id || isFull}
+                          onClick={() => isFull ? handleToggleWaiting(sched.id) : handleToggleAttendance(sched.id)}
+                          className={`attend-btn ${isAttending ? 'on' : isFull ? (sched.my_waitlist_position ? 'waiting' : 'wait') : ''}`}
+                          style={{ display: 'flex', alignItems: 'center', gap: '4px' }}
+                          disabled={attendingScheduleId === sched.id}
+                          title={isFull ? (sched.my_waitlist_position ? '누르면 대기를 취소합니다' : '정원이 찼습니다. 대기하면 자리가 날 때 자동으로 참석 처리됩니다.') : undefined}
                         >
                           {attendingScheduleId === sched.id ? (
                             <>
@@ -3003,7 +3072,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                           ) : isAttending ? (
                             '참석 취소'
                           ) : isFull ? (
-                            '모집 마감'
+                            sched.my_waitlist_position ? `대기 ${sched.my_waitlist_position}번 · 취소` : '대기 신청'
                           ) : (
                             '참석 신청'
                           )}
@@ -3045,7 +3114,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                     }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                         <Clock size={13} color="var(--color-text-muted)" />
-                        <span style={{ fontWeight: '600', color: 'var(--color-text-main)' }}>{sched.event_date}</span>
+                        <span style={{ fontWeight: '600', color: 'var(--color-text-main)' }} title={sched.event_date}>{friendlyDate(sched)}</span>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                         <MapPin size={13} color="var(--color-text-muted)" />
@@ -3071,6 +3140,11 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                           </span>
                         )}
                       </div>
+                      {Boolean(sched.waitlist?.length) && (
+                        <div className="waitlist-line">
+                          <b>대기 {sched.waitlist!.length}명</b> · {sched.waitlist!.map(w => w.user_name).join(', ')}
+                        </div>
+                      )}
                     </div>
 
                     <ScheduleActions

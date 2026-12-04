@@ -59,6 +59,8 @@ export interface ScheduleHighlight {
   total_members?: number;
   max_attendees?: number;
   is_attending?: boolean;
+  waitlist_count?: number;
+  my_waitlist_position?: number;
 }
 
 export interface MemberItem {
@@ -199,6 +201,8 @@ export interface ClubScheduleItem {
   creator_name: string;
   created_at: string;
   is_attending: boolean;
+  waitlist?: { user_id: number; user_name: string; user_cell?: string }[];
+  my_waitlist_position?: number;
   is_pinned?: number;
   comments?: ClubCommentItem[];
   reactions?: Record<string, number>;

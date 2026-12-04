@@ -226,6 +226,8 @@ const ThreadView: React.FC<{ user: User; clubId: number; memberId?: number; titl
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  // 알림 링크로 바로 열면 제목을 모르므로 대화를 불러온 뒤 채운다.
+  const [head, setHead] = useState({ title, sub });
   const bodyRef = useRef<HTMLDivElement>(null);
   const path = `/api/clubs/${clubId}/messages/${memberId ?? user.id}`;
 
@@ -234,12 +236,13 @@ const ThreadView: React.FC<{ user: User; clubId: number; memberId?: number; titl
       const data = await json(await fetch(path));
       setMessages(data.messages || []);
       setOtherUnread(Number(data.thread?.other_unread) || 0);
+      if (!title && data.thread) setHead({ title: threadTitle(data.thread), sub: threadSub(data.thread) });
       setError('');
     } catch (e: any) {
       setError(e.message);
       setMessages(prev => prev ?? []);
     }
-  }, [path]);
+  }, [path, title]);
 
   // 보고 있는 동안 상대 답장을 조용히 받아 온다.
   useEffect(() => {
@@ -286,7 +289,7 @@ const ThreadView: React.FC<{ user: User; clubId: number; memberId?: number; titl
     <>
       <div className="sheet-head">
         <button className="icon-btn" onClick={onBack} aria-label="뒤로"><ArrowLeft size={20} /></button>
-        <h3>{title}{sub && <span className="sub">{sub}</span>}</h3>
+        <h3>{head.title || '대화'}{head.sub && <span className="sub">{head.sub}</span>}</h3>
         <button className="icon-btn" onClick={onClose} aria-label="닫기"><X size={20} /></button>
       </div>
       <div className="sheet-body" ref={bodyRef}>

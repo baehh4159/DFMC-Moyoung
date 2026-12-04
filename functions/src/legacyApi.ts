@@ -1,7 +1,7 @@
 import { readLegacyFeedPage } from '../lib/legacyFeedReader.js';
 import { setLegacyManagers, proposeHandover, agreeHandover, pendingHandovers, delegateManager } from '../lib/legacyManagers.js';
 import { samePerson, isClubManager } from '../lib/identity.js';
-import { saveParticipation, participantsOf, participantsByClub, withParticipants, createWithParticipants } from '../src/participation.js';
+import { saveParticipation, participantsOf, participantsByClub, withParticipants, createWithParticipants, capacityOf, waitlistOf, saveWaiting, promoteWaitlist } from '../src/participation.js';
 import { parseMoyoungDate, scheduleTimes } from '../src/dateTime.js';
 import { findCell } from '../src/cellName.js';
 import { listThreads, unreadCount, readThread, sendMessage, messageTargets, messageAttendees } from '../src/messages.js';
@@ -138,6 +138,14 @@ async function buildClubAnalytics(db: any, clubId: number, clubName: string, clu
 }
 
 // 로그인한 회원이 대상인 활성 맞춤 환영 문구가 있으면 전체 문구 대신 돌려준다.
+// 홈 일정 카드용 대기 정보. 정원이 찼고 아직 신청하지 않은 회원에게만 읽는다.
+async function waitInfo(db: any, docId: string, data: any, count: number, attending: boolean, user: any) {
+  const cap = capacityOf(data);
+  if (!user || attending || !cap || count < cap) return {};
+  const list = await waitlistOf(db, docId).catch(() => []);
+  return { waitlist_count: list.length, my_waitlist_position: list.findIndex((w: any) => samePerson(w, user)) + 1 };
+}
+
 async function welcomeFor(db: any, user: any, fallback: any) {
   if (!user?.id) return fallback;
   const snap = await getDocs(query(collection(db, 'targeted_welcomes'), where('user_ids', 'array-contains', user.id)));
@@ -203,7 +211,8 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
             if(!user) return schedule;
             const source=await getDoc(doc(db,'club_schedules',schedule.sourceId));
             const attendees=await participantsOf(db,'club_schedules',schedule.sourceId,source.data());
-            return {...schedule,attendees_count:attendees.length,is_attending:attendees.some((entry:any)=>samePerson(entry,user))};
+            const is_attending=attendees.some((entry:any)=>samePerson(entry,user));
+            return {...schedule,attendees_count:attendees.length,is_attending,...await waitInfo(db,schedule.sourceId,source.data(),attendees.length,is_attending,user)};
           }));
           const welcome=await welcomeFor(db,user,result.welcome);
           return makeResponse({...result,schedules,highlightedSchedules:schedules,welcome,welcomeMessage:welcome});
@@ -275,6 +284,8 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
         // 각 모영별 일정 중 가장 날짜가 빠른(가장 임박한) 단 1개만 선정
         const earliestList = [...schedulesByClub.values()].map(list => list.sort((a, b) => a.timestamp - b.timestamp)[0]);
         const attendeeLists = await Promise.all(earliestList.map(item => participantsOf(db, 'club_schedules', item.source_doc_id, item)));
+        const waitInfos = await Promise.all(earliestList.map((item, index) => waitInfo(db, item.source_doc_id, item, attendeeLists[index].length,
+          attendeeLists[index].some((a: any) => samePerson(a, currentUser)), uSnap?.exists() ? currentUser : null)));
         earliestList.forEach((earliest, index) => {
           const attendees = attendeeLists[index];
           const isAttending = attendees.some((a: any) => samePerson(a, currentUser));
@@ -291,6 +302,7 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
             total_members: earliest.total_members,
             max_attendees: earliest.max_attendees ?? undefined,
             is_attending: isAttending,
+            ...waitInfos[index],
             timestamp: earliest.timestamp
           });
         });
@@ -511,6 +523,18 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
                 is_attending: isAttending
               };
             });
+
+          // 정원이 찬 앞으로의 일정만 대기 명단을 읽는다.
+          const fullSchedules = schedules.filter((s: any) => {
+            const cap = capacityOf(s);
+            return cap && (s.attendees || []).length >= cap && (scheduleTimes(s).endsAtMs ?? 0) > Date.now();
+          });
+          const waitlists = await Promise.all(fullSchedules.map((s: any) => waitlistOf(db, `sched_${s.id}`).catch(() => [])));
+          fullSchedules.forEach((s: any, i: number) => {
+            const list = waitlists[i];
+            s.waitlist = list.map((w: any) => ({ user_id: w.user_id, user_name: w.user_name, user_cell: w.user_cell ?? '' }));
+            s.my_waitlist_position = list.findIndex((w: any) => samePerson(w, currentUser)) + 1;
+          });
 
           // Chat (already filtered by club_id)
           const chat = chatSnap.docs
@@ -912,6 +936,14 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
           return makeResponse(await saveParticipation(db, 'club_schedules', 'sched_' + schedAttendMatch[1], clubId, currentUsername, body.attending));
         }
 
+        // POST /api/clubs/:id/schedules/:schedId/waitlist { waiting } 정원이 찬 일정 대기 신청·취소
+        const schedWaitMatch = subPath.match(/^\/schedules\/(\d+)\/waitlist$/);
+        if (schedWaitMatch && method === 'POST') {
+          if (!currentUsername) return makeResponse({ error: '로그인이 필요합니다.' }, 401);
+          if (typeof body?.waiting !== 'boolean') return makeResponse({ error: '대기 상태를 확인해 주세요.' }, 400);
+          return makeResponse(await saveWaiting(db, 'sched_' + schedWaitMatch[1], clubId, currentUsername, body.waiting));
+        }
+
         // PUT /api/clubs/:id/schedules/:schedId (Edit Schedule)
         const delSchedMatch = subPath.match(/^\/schedules\/(\d+)$/);
         if (delSchedMatch && method === 'PUT') {
@@ -941,7 +973,9 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
           if (!changes.length) return makeResponse({ message: '바뀐 내용이 없습니다.', schedule: { ...old, attendees } });
           const update = { title, event_date, ...times, location, fee_info, max_attendees, updated_at: new Date().toISOString() };
           await updateDoc(ref, update);
-          const updated = { ...old, ...update, attendees };
+          // 정원을 늘리거나 없앴으면 대기자를 참석으로 옮긴다.
+          const promoted = changes.includes('모집 인원') ? await promoteWaitlist(db, `sched_${delSchedMatch[1]}`) : [];
+          const updated = { ...old, ...update, attendees: promoted.length ? await participantsOf(db, 'club_schedules', `sched_${delSchedMatch[1]}`, { participation_v: 2 }) : attendees };
           if (wantsKakao(body)) await queueScheduleNotice(db, 'updated', updated, actor, changes);
           return makeResponse({ message: '일정이 수정되었습니다.', schedule: updated, changes });
         }

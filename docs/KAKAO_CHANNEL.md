@@ -1,6 +1,6 @@
 # 총무↔구성원 메시지와 카카오톡 채널 연동
 
-2026-12-04 구현. **미배포.** 로컬 에뮬레이터 테스트(`functions/tests/messagesKakao.test.mjs`)와 로컬 화면으로만 확인했다. 실제 카카오 채널·챗봇과의 연결은 아래 설정 후 운영에서 처음 확인해야 한다.
+2026-12-04 구현. **미배포.** 로컬 에뮬레이터 테스트(`functions/tests/messagesKakao.test.mjs`, `convenience.test.mjs`, `waitlist.test.mjs`)와 로컬 화면으로만 확인했다. 실제 카카오 채널·챗봇과의 연결은 아래 설정 후 운영에서 처음 확인해야 한다.
 
 ## 1. 기능 요약
 
@@ -8,12 +8,17 @@
 | --- | --- | --- |
 | 웹 1:1 메시지 | 자기 모영 총무들에게 문의, 자기 대화만 조회 | 모영 문의함에서 모든 문의 조회, 원하는 구성원에게 먼저 보내기 |
 | 카카오톡 채널 대화 | `문의`, `메시지`, `대화 N`, 바로 답장 | 같은 명령으로 받은 문의 확인·답장 |
-| 모임 알림 | 새 모임·변경·취소 알림 받기 | 일정 등록/수정 시 알림 여부 선택(기본 켬) |
+| 모임 알림 | 새 모임·변경·취소 알림, 신청한 모임 하루 전 알림, 대기 → 참석 확정 알림 | 일정 등록/수정 시 알림 여부 선택(기본 켬) |
+| 채널에서 참석 | `일정` → `참석 N` / `참석 취소 N` / `대기 N`, `내 일정` | 같음 |
+| 참석자 단체 메시지 | 받기(각자 1:1 대화방으로) | 일정 카드 [총무] → [참석자에게 메시지] |
 
 - 한 대화방은 `모영 + 구성원` 하나다. 총무가 여러 명이면 같은 대화방을 함께 본다. 구성원끼리는 메시지를 보낼 수 없다.
 - 전체·서버 관리자도 `manager_ids`에 없으면 남의 대화를 볼 수 없다.
 - 게스트는 메시지와 카카오 연결을 쓸 수 없다.
 - 모임 알림은 새 모임 등록, 일정 수정(바뀐 항목만 표시), 앞으로의 일정 삭제(취소)에서 나간다. 받는 사람은 카카오 연결과 `모임 알림`을 켠 성도 전체다(홈 일정처럼 모영 구분 없이 공개되는 범위). 취소 알림은 참석 신청자에게만 간다. 작성한 총무 본인은 제외한다.
+- 리마인더: `remindKakaoSchedules`가 매시간 시작 24시간 안(30분 이내 제외)으로 들어온 일정을 찾아 참석 신청자에게 한 번 보낸다. 밤 10시~아침 8시(한국 시간)에는 보내지 않고 다음 실행으로 미룬다. `_kakaoReminders/{일정문서}_{시작시각}` 표시와 대기열 문서를 한 batch로 만들어 같은 일정·시각에는 한 번만 나간다. 일시를 바꾸면 새 시각으로 다시 알린다.
+- 대기 → 참석 확정: 정원이 찬 일정에 대기한 성도는 참석 취소나 정원 증가로 자리가 나면 먼저 대기한 순서대로 자동 참석 처리되고(`promoteWaitlist`, 트랜잭션) 그 사람에게만 알림이 간다.
+- 알림 링크: 모임 알림은 `?club=모영&schedule=일정`(그 일정 카드로 이동·강조), 메시지 알림은 `?club=모영&msg=me`(구성원) 또는 `&msg=구성원ID`(총무)로 그 대화방을 바로 연다.
 
 ## 2. 구조
 
@@ -37,7 +42,10 @@ _kakaoOutbox 생성 ─▶ deliverKakaoOutbox(트리거) ─▶ 카카오 이벤
 | `functions/src/messages.js` | 대화방·권한·안 읽음 수·발송 대기열 추가 |
 | `functions/src/kakaoChannel.js` | 연결 번호, 알림 설정, 스킬 대화 명령, 이벤트 API 발송, 대기열 처리 |
 | `functions/src/kakaoOutbox.js` | 대기열 문서 형식(undefined 제거, 만료 시각) |
-| `functions/src/kakaoTriggers.js` | `deliverKakaoOutbox` Firestore 트리거 |
+| `functions/src/kakaoTriggers.js` | `deliverKakaoOutbox` Firestore 트리거, `remindKakaoSchedules` 매시간 리마인더 |
+| `functions/src/kakaoReminders.js` | 리마인더 대상 찾기, 조용한 시간, 오늘/내일 표시 |
+| `functions/src/mySchedules.js` | 다가오는 일정, 내가 신청한 일정(웹 `내가 신청한 모임`, 채널 `내 일정`) |
+| `functions/src/participation.js` | 참석 저장, 대기 신청(`saveWaiting`)과 자동 참석 처리(`promoteWaitlist`) |
 | `functions/src/legacyApi.ts` | 메시지 라우트, `PUT /api/clubs/:id/schedules/:sid`(일정 수정), 일정 등록·수정·취소 알림 대기열 |
 | `functions/src/apiGateway.js`, `api.js` | `/api/kakao/skill`(세션 없음, 스킬 키 검사), `/api/kakao/*`(로그인 필요), Secret 연결 |
 | `client/src/components/MessagesSheet.tsx` | 메시지함·대화·받는 사람 선택 시트 |
@@ -52,7 +60,10 @@ _kakaoOutbox 생성 ─▶ deliverKakaoOutbox(트리거) ─▶ 카카오 이벤
 | `GET /api/clubs/:id/messages/:memberId` | 대화 열기(읽음 처리) |
 | `POST /api/clubs/:id/messages` | `{content, member_id?}` 보내기. 총무는 `member_id` 필수 |
 | `GET /api/clubs/:id/message-members` | 총무가 보낼 수 있는 구성원 목록 |
-| `PUT /api/clubs/:id/schedules/:sid` | 일정 수정. `notify_kakao:false`면 알림 생략 |
+| `PUT /api/clubs/:id/schedules/:sid` | 일정 수정. `notify_kakao:false`면 알림 생략. 정원을 늘리면 대기자를 참석으로 옮긴다 |
+| `POST /api/clubs/:id/schedules/:sid/message` | `{content}` 총무가 참석자 각자에게 1:1 메시지(게스트·총무 제외, 앞에 `[모임명]`) |
+| `POST /api/clubs/:id/schedules/:sid/waitlist` | `{waiting}` 정원이 찬 일정 대기 신청·취소(게스트 불가) |
+| `GET /api/me/schedules` | 내가 신청한 앞으로의 모임(시작 순) |
 | `GET /api/kakao/status`, `POST /api/kakao/link-code`, `POST /api/kakao/settings`, `POST /api/kakao/unlink` | 연결 상태·번호·알림 설정·해제 |
 | `POST /api/kakao/skill` | 카카오 오픈빌더 스킬 전용 |
 
@@ -82,9 +93,9 @@ _kakaoOutbox 생성 ─▶ deliverKakaoOutbox(트리거) ─▶ 카카오 이벤
 7. **배포**(사용자 확인 후):
    ```
    npm run build
-   npx firebase deploy --only functions:api,functions:deliverKakaoOutbox,functions:cleanApiSessions,hosting --project moyoung-abd47
+   npx firebase deploy --only functions:api,functions:deliverKakaoOutbox,functions:remindKakaoSchedules,functions:cleanApiSessions,hosting --project moyoung-abd47
    ```
-   Firestore/Storage 규칙은 바꾸지 않았다(브라우저 직접 접근 계속 차단).
+   Firestore/Storage 규칙은 바꾸지 않았다(브라우저 직접 접근 계속 차단). 새 색인도 필요 없다. `remindKakaoSchedules`는 Cloud Scheduler 작업을 함께 만든다(처음 배포 때 Cloud Scheduler API 사용 설정을 묻는다). 카카오 설정이 비어 있으면 아무것도 하지 않는다.
 8. **확인**: 채널 친구 추가 → 웹에서 연결 번호 받기 → 채널에 `연결 123456` → `도움말` 응답 확인 → 테스트 모영에서 일정 등록 후 알림 수신 확인.
 
 ## 4. 채널 대화 명령
@@ -97,7 +108,10 @@ _kakaoOutbox 생성 ─▶ deliverKakaoOutbox(트리거) ─▶ 카카오 이벤
 | `답장 내용` | 열린 대화방에 보내기 |
 | `대화 닫기` | 답장 대상 해제 |
 | `문의` / `문의 풋살` | 문의할 모영 목록 / 해당 모영 총무에게 문의 시작 |
-| `일정` | 모영마다 가장 임박한 모임 1개 |
+| `일정` | 모영마다 가장 임박한 모임 1개(최대 5개, 번호·인원·신청 여부 표시) |
+| `참석 1` / `참석 취소 1` | `일정`·`내 일정` 목록 번호로 참석 신청·취소. 정원이 차면 `대기 1`을 권한다 |
+| `대기 1` / `대기 취소 1` | 정원이 찬 모임 대기 신청·취소. 자리가 나면 자동 참석 처리 후 알림 |
+| `내 일정` | 내가 신청한 앞으로의 모임 |
 | `알림 끄기` / `알림 켜기` | 모임·메시지 알림 전체 |
 | `연결 해제` | 연결 끊기 |
 
@@ -115,7 +129,7 @@ _kakaoOutbox 생성 ─▶ deliverKakaoOutbox(트리거) ─▶ 카카오 이벤
   ```
   curl -X POST http://127.0.0.1:3001/api/kakao/skill -H "Content-Type: application/json" -H "x-moyoung-skill-key: local-skill-key" -d "{\"userRequest\":{\"utterance\":\"도움말\",\"user\":{\"id\":\"test-user\"}}}"
   ```
-- 테스트: `npx firebase emulators:exec --project demo-moyoung-security --config firebase.security-test.json --only firestore "node --test functions/tests/messagesKakao.test.mjs"`
+- 테스트: `npx firebase emulators:exec --project demo-moyoung-security --config firebase.security-test.json --only firestore "node --test functions/tests/messagesKakao.test.mjs"` (같은 방식으로 `convenience.test.mjs`, `waitlist.test.mjs`)
 
 ## 참고 문서
 
