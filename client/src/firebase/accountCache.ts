@@ -62,6 +62,16 @@ export function syncCachesAfter(pathname: string, method: string, body: any, res
     eachCache('dfmc_club_cache_' + clubId, data => data && ({ ...data, schedules: (data.schedules || []).filter((s: any) => Number(s.id) !== id) }));
     return;
   }
+  if (schedule && method === 'PUT' && result?.schedule) {
+    // 일정 수정: 바뀐 항목만 홈·피드 저장본에 반영한다. 날짜가 바뀌면 홈 대표 일정 순서는 다음 재조회에서 맞춘다.
+    const id = Number(schedule[1]), changed = result.schedule;
+    const patch = { title: changed.title, event_date: changed.event_date, location: changed.location, fee_info: changed.fee_info,
+      max_attendees: changed.max_attendees ?? undefined };
+    eachCache('dfmc_lobby_cache', data => mapLobbySchedules(data, list => list.map(s => Number(s.id) !== id ? s : { ...s, ...patch,
+      ...(timeOf(changed) ? { timestamp: timeOf(changed) } : {}) })));
+    eachCache('dfmc_club_cache_' + clubId, data => data && ({ ...data, schedules: (data.schedules || []).map((s: any) => Number(s.id) !== id ? s : { ...s, ...patch }) }));
+    return;
+  }
   if (rest === '/schedules' && method === 'POST' && result?.schedule) {
     const created = result.schedule;
     eachCache('dfmc_club_cache_' + clubId, data => data && ({ ...data,

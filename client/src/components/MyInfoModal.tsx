@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { User } from '../types';
-import { User as UserIcon, X, Check, RefreshCw, AlertCircle } from 'lucide-react';
+import { X, Check, RefreshCw, AlertCircle } from 'lucide-react';
+import { KakaoSettings } from './KakaoSettings';
 
 interface MyInfoModalProps {
   user: User;
@@ -189,37 +190,20 @@ export const MyInfoModal: React.FC<MyInfoModalProps> = ({
     <div className="modal-overlay" onClick={onClose}>
       <div
         className="modal-content animate-fade-in"
-        style={{ maxWidth: '420px', padding: '22px' }}
+        style={{ maxWidth: '420px', padding: '22px', maxHeight: '90vh', overflowY: 'auto' }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <div style={{
-              width: '32px',
-              height: '32px',
-              borderRadius: '50%',
-              background: 'var(--color-primary-light)',
-              color: 'var(--color-primary)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}>
-              <UserIcon size={18} />
-            </div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '18px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <span className="avatar lg">{user.name.slice(0, 1)}</span>
             <div>
-              <h3 style={{ fontSize: '16.5px', fontWeight: '800', margin: 0 }}>내 정보</h3>
-              <p style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', margin: 0 }}>
-                성도 기본 정보 및 소속 셀 관리
-              </p>
+              <h3 style={{ fontSize: '18px', fontWeight: '800', margin: 0, letterSpacing: '-0.02em' }}>{user.name}</h3>
+              <p style={{ fontSize: '12.5px', color: 'var(--color-text-light)', margin: 0 }}>{user.cell_name}</p>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: '4px' }}
-          >
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="닫기">
             <X size={20} />
           </button>
         </div>
@@ -262,11 +246,10 @@ export const MyInfoModal: React.FC<MyInfoModalProps> = ({
 
         {/* User Info Details Card */}
         <div style={{
-          background: '#f8fafc',
-          border: '1px solid var(--color-border)',
-          borderRadius: 'var(--radius-md)',
-          padding: '14px',
-          marginBottom: '18px',
+          background: 'var(--color-card-subtle)',
+          borderRadius: '14px',
+          padding: '14px 16px',
+          marginBottom: '14px',
           display: 'flex',
           flexDirection: 'column',
           gap: '8px'
@@ -295,13 +278,17 @@ export const MyInfoModal: React.FC<MyInfoModalProps> = ({
               fontSize: '12.5px',
               fontWeight: '700',
               color: 'var(--color-primary)',
-              background: '#eff6ff',
+              background: '#fff',
               padding: '2px 8px',
               borderRadius: '6px'
             }}>
               {user.cell_name}
             </span>
           </div>
+        </div>
+
+        <div style={{ marginBottom: '20px' }}>
+          <KakaoSettings />
         </div>
 
         {/* Change Cell Form (수기 직접 작성) */}

@@ -2,7 +2,11 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { onRequest } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
 import { dispatchApi } from './apiGateway.js';
+import { readKakaoConfig } from './kakaoChannel.js';
 const mailConfig = defineSecret('MOYOUNG_MAIL_CONFIG');
+// 카카오톡 채널 연동 설정(JSON). 쓰지 않을 때는 {}로 만들어 둔다. docs/KAKAO_CHANNEL.md 참고.
+const kakaoConfig = defineSecret('MOYOUNG_KAKAO_CONFIG');
+const kakao = { config: () => readKakaoConfig(kakaoConfig.value()) };
 const PUBLIC_ORIGIN = 'https://moyoung-abd47.web.app';
 const config = () => JSON.parse(mailConfig.value() || '{}');
 async function sendMail(templateId, params) {
@@ -34,12 +38,13 @@ const mail = {
       message:`관리자 계정 ${username}이 인증번호 5회 오류로 잠겼습니다. 24시간 안에 잠금 해제 버튼을 눌러주세요.` });
   },
 };
-export const api = onRequest({region:'asia-northeast3',maxInstances:5,secrets:[mailConfig],cors:false},async(req,res)=>{
+export const api = onRequest({region:'asia-northeast3',maxInstances:5,secrets:[mailConfig,kakaoConfig],cors:false},async(req,res)=>{
   res.set('Cache-Control','no-store');
   res.set('X-Content-Type-Options','nosniff');
   try {
     const response = await dispatchApi(getFirestore(), { url:new URL(req.originalUrl,'https://moyoung.invalid'),
-      method:req.method, body:req.body || {}, token:(req.get('authorization') || '').replace(/^Bearer /,''), ip:req.ip || '' },mail);
+      method:req.method, body:req.body || {}, token:(req.get('authorization') || '').replace(/^Bearer /,''), ip:req.ip || '',
+      headers:{ 'x-moyoung-skill-key':req.get('x-moyoung-skill-key') || '' } },mail,kakao);
     res.status(response.status).type(response.headers.get('content-type') || 'application/json').send(await response.text());
   } catch(error) {
     res.status(error.status || 500).json({error:error.status ? error.message : '요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.',...(error.is_locked ? {is_locked:true} : {})});

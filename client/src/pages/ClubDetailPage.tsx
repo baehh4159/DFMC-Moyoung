@@ -8,7 +8,7 @@ import {
   ArrowLeft, Edit3, Image as ImageIcon, X, Trash2,
   Send, CornerDownRight, Heart, Handshake,
   Pin, PinOff, MoreVertical, MessageCircle, Calendar, Vote,
-  Clock, MapPin, DollarSign, Plus, Check, Eye, BarChart3, Loader2, RefreshCw
+  Clock, MapPin, DollarSign, Wallet, Plus, Check, Eye, BarChart3, Loader2, RefreshCw
 } from 'lucide-react';
 import { ClubAnalyticsModal } from '../components/ClubAnalyticsModal';
 
@@ -17,12 +17,14 @@ interface ClubDetailPageProps {
   user: User;
   initialTab?: 'talk' | 'polls' | 'posts' | 'schedules' | 'photos';
   onBackToLobby: () => void;
+  onOpenMessages?: (clubId: number) => void;
 }
 
 export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
   clubId,
   user,
   onBackToLobby,
+  onOpenMessages,
 }) => {
   const accountCache = cacheForAccount(user.username);
   const [data, setData] = useState<ClubDetailData | null>(() => {
@@ -69,6 +71,9 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
   const [schedLocation, setSchedLocation] = useState('');
   const [schedFee, setSchedFee] = useState('10,000원');
   const [schedMax, setSchedMax] = useState('');
+  // 수정 중인 일정 ID(없으면 새 일정). 카카오톡 채널 알림은 기본으로 보낸다.
+  const [editingSchedId, setEditingSchedId] = useState<number | null>(null);
+  const [schedNotify, setSchedNotify] = useState(true);
   const [attendingScheduleId, setAttendingScheduleId] = useState<number | null>(null);
 
   // Feed Post Creation & Explorer File Upload
@@ -843,6 +848,35 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
     }
   };
 
+  const closeScheduleModal = () => {
+    setShowSchedModal(false);
+    setEditingSchedId(null);
+    setSchedNotify(true);
+    setSchedTitle('');
+    setSchedDate('');
+    setSchedStartTime('22:00');
+    setSchedEndTime('23:59');
+    setSchedLocation('');
+    setSchedFee('10,000원');
+    setSchedMax('');
+  };
+
+  // 기존 일정 문구(YYYY-MM-DD HH:MM ~ HH:MM)를 폼에 채워 수정 창을 연다.
+  const openEditSchedule = (sched: ClubScheduleItem) => {
+    const match = String(sched.event_date || '').match(/^(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}:\d{2}))?(?:\s*~\s*(\d{1,2}:\d{2}))?/);
+    const pad = (t?: string) => t ? t.padStart(5, '0') : '';
+    setEditingSchedId(sched.id);
+    setSchedNotify(true);
+    setSchedTitle(sched.title || '');
+    setSchedDate(match?.[1] || '');
+    setSchedStartTime(pad(match?.[2]) || '19:00');
+    setSchedEndTime(pad(match?.[3]) || '21:00');
+    setSchedLocation(sched.location || '');
+    setSchedFee(sched.fee_info || '');
+    setSchedMax(sched.max_attendees ? String(sched.max_attendees) : '');
+    setShowSchedModal(true);
+  };
+
   // 13. Create Schedule Handler (Popup Modal)
   const handleCreateSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -852,28 +886,32 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
     }
     try {
       const combinedDate = `${schedDate} ${schedStartTime} ~ ${schedEndTime}`;
-      const res = await fetch(`/api/clubs/${clubId}/schedules`, {
-        method: 'POST',
+      const editingId = editingSchedId;
+      const res = await fetch(editingId ? `/api/clubs/${clubId}/schedules/${editingId}` : `/api/clubs/${clubId}/schedules`, {
+        method: editingId ? 'PUT' : 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({
           title: schedTitle.trim(),
           event_date: combinedDate,
           location: schedLocation.trim(),
           fee_info: schedFee.trim() || '10,000원',
-          max_attendees: schedMax.trim() ? Number(schedMax) : null
+          max_attendees: schedMax.trim() ? Number(schedMax) : null,
+          notify_kakao: schedNotify
         }),
       });
       const resData = await res.json();
       if (!res.ok) throw new Error(resData.error);
       flash(resData.message);
-      setShowSchedModal(false);
-      setSchedTitle('');
-      setSchedDate('');
-      setSchedStartTime('22:00');
-      setSchedEndTime('23:59');
-      setSchedLocation('');
-      setSchedFee('10,000원');
-      setSchedMax('');
+      closeScheduleModal();
+      if (editingId && resData.schedule) {
+        // 수정은 참석자·댓글·반응을 그대로 두고 바뀐 항목만 반영한다.
+        const changed = resData.schedule;
+        setData(prev => prev ? { ...prev, schedules: prev.schedules.map(s => s.id !== editingId ? s : {
+          ...s, title: changed.title, event_date: changed.event_date, location: changed.location, fee_info: changed.fee_info,
+          max_attendees: changed.max_attendees ?? undefined, ...(Array.isArray(changed.attendees) ? { attendees: changed.attendees } : {}),
+        }) } : prev);
+        return;
+      }
       // Optimistic add schedule
       if (resData.schedule) {
         setData(prev => {
@@ -2429,187 +2467,58 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
       )}
 
       {/* Toast Feedback */}
-      {actionMessage && (
-        <div style={{
-          position: 'fixed',
-          top: '20px',
-          left: '50%',
-          transform: 'translateX(-50%)',
-          background: '#0f172a',
-          color: '#ffffff',
-          padding: '10px 20px',
-          borderRadius: '30px',
-          fontSize: '13px',
-          fontWeight: '700',
-          zIndex: 9999,
-          boxShadow: '0 8px 20px rgba(0,0,0,0.2)',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '8px'
-        }}>
-          <span>✨</span>
-          <span>{actionMessage}</span>
-        </div>
-      )}
+      {actionMessage && <div className="toast">{actionMessage}</div>}
 
-      {actionError && (
-        <div style={{
-          position: 'fixed',
-          top: '20px',
-          left: '50%',
-          transform: 'translateX(-50%)',
-          background: '#ef4444',
-          color: '#ffffff',
-          padding: '10px 20px',
-          borderRadius: '30px',
-          fontSize: '13px',
-          fontWeight: '700',
-          zIndex: 9999,
-          boxShadow: '0 8px 20px rgba(239,68,68,0.3)',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '8px'
-        }}>
-          <span>⚠️</span>
-          <span>{actionError}</span>
-        </div>
-      )}
+      {actionError && <div className="toast error">{actionError}</div>}
 
-      {/* Top Header: Clean Threads-style bar */}
-      <div style={{
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        padding: '12px 16px',
-        borderBottom: '1px solid #f1f5f9',
-        background: '#ffffff',
-        position: 'sticky',
-        top: 0,
-        zIndex: 20
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          <button
-            type="button"
-            onClick={onBackToLobby}
-            style={{
-              background: 'none',
-              border: 'none',
-              cursor: 'pointer',
-              padding: '4px',
-              display: 'flex',
-              alignItems: 'center',
-              color: '#0f172a',
-              borderRadius: '8px',
-              transition: 'background-color 0.15s'
-            }}
-            title="뒤로가기 (홈으로 이동)"
-          >
-            <ArrowLeft size={20} />
+      {/* Top Header */}
+      <div className="club-bar">
+        <button type="button" className="icon-btn" onClick={onBackToLobby} title="홈으로" aria-label="뒤로">
+          <ArrowLeft size={21} />
+        </button>
+        <div className="club-bar-icon">{club.icon}</div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+            <h1 className="club-bar-title">{club.name}</h1>
+            {user.role === 'head_admin' && (
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 28, height: 28, borderRadius: 8 }}
+                onClick={() => {
+                  setEditName(club.name);
+                  setShowEditModal(true);
+                }}
+                title="모영 이름 수정 (전체 관리자)"
+              >
+                <Edit3 size={14} />
+              </button>
+            )}
+          </div>
+          {managers.length > 0 && <div className="club-bar-sub">총무 {managers.join(', ')}</div>}
+        </div>
+
+        {/* 전체 관리자 및 서버 관리자 전용 누적 조회수 (일반 성도, 총무, 미디어 관리자에게는 일체 노출되지 않음) */}
+        {(user.role === 'head_admin' || user.role === 'server_admin') && (
+          <button type="button" className="pill-btn" onClick={() => setShowAnalyticsModal(true)} title="일별·주별·월별 접속 통계">
+            <Eye size={13} />
+            {(club.view_count || 0).toLocaleString()}
           </button>
-          <div style={{
-            width: '34px',
-            height: '34px',
-            borderRadius: '10px',
-            background: 'linear-gradient(135deg, #1e3a8a 0%, #2563eb 100%)',
-            color: 'white',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            fontSize: '18px',
-            boxShadow: '0 2px 5px rgba(37, 99, 235, 0.2)',
-            flexShrink: 0,
-            cursor: 'default',
-            userSelect: 'none'
-          }}>
-            {club.icon}
-          </div>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-              <h1 style={{ fontSize: '17px', fontWeight: '800', color: '#0f172a', margin: 0, letterSpacing: '-0.3px', cursor: 'default' }}>
-                {club.name}
-              </h1>
-              {user.role === 'head_admin' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditName(club.name);
-                    setShowEditModal(true);
-                  }}
-                  className="btn btn-sm"
-                  style={{
-                    padding: '2px 7px',
-                    fontSize: '11px',
-                    color: '#2563eb',
-                    background: '#eff6ff',
-                    border: '1px solid #bfdbfe',
-                    borderRadius: '6px',
-                    fontWeight: '700'
-                  }}
-                  title="모영 이름 수정 (전체 관리자)"
-                >
-                  <Edit3 size={11} />
-                  수정
-                </button>
-              )}
-              {/* 전체 관리자 및 서버 관리자 전용 누적 조회수 (일반 성도, 총무, 미디어 관리자에게는 일체 노출되지 않음) */}
-              {(user.role === 'head_admin' || user.role === 'server_admin') && (
-                <button
-                  type="button"
-                  onClick={() => setShowAnalyticsModal(true)}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '4px',
-                    background: '#f0fdf4',
-                    color: '#15803d',
-                    border: '1px solid #bbf7d0',
-                    padding: '2px 8px',
-                    borderRadius: '6px',
-                    fontSize: '11px',
-                    fontWeight: '700',
-                    cursor: 'pointer',
-                    transition: 'all 0.15s ease'
-                  }}
-                  onMouseEnter={(e) => {
-                    e.currentTarget.style.background = '#dcfce7';
-                    e.currentTarget.style.borderColor = '#86efac';
-                  }}
-                  onMouseLeave={(e) => {
-                    e.currentTarget.style.background = '#f0fdf4';
-                    e.currentTarget.style.borderColor = '#bbf7d0';
-                  }}
-                  title="[관리자 전용] 눌러서 일별·주별·월별 접속 통계를 확인합니다."
-                >
-                  <Eye size={12} color="#16a34a" />
-                  <span>누적 조회수</span>
-                  <strong style={{ color: '#166534', fontWeight: '800' }}>
-                    {(club.view_count || 0).toLocaleString()}회
-                  </strong>
-                  <span style={{ fontSize: '9.5px', background: '#bbf7d0', color: '#14532d', padding: '1px 4px', borderRadius: '4px', marginLeft: '2px' }}>
-                    통계분석 📊
-                  </span>
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+        )}
 
-        {/* Handover Vote button (only if manager & pending votes exist) */}
+        {/* 총무 인계 안건 (총무만) */}
         {isManager && (
-          <button
-            type="button"
-            onClick={() => setShowHandoverModal(true)}
-            className="btn btn-sm"
-            style={{
-              background: '#fef08a',
-              color: '#854d0e',
-              fontSize: '11px',
-              padding: '4px 8px',
-              borderRadius: '8px',
-              fontWeight: '700'
-            }}
-          >
-            총무 안건{data?.handoverVotes?.length ? ` (${data.handoverVotes.length})` : ''}
+          <button type="button" className="pill-btn" onClick={() => setShowHandoverModal(true)}>
+            총무 안건
+            {data?.handoverVotes?.length ? <span className="count-badge">{data.handoverVotes.length}</span> : null}
+          </button>
+        )}
+
+        {/* 1:1 메시지: 총무는 문의함, 구성원은 총무에게 문의 */}
+        {onOpenMessages && (isRealManager || managerIds(club).length > 0) && (
+          <button type="button" className="pill-btn primary" onClick={() => onOpenMessages(clubId)}>
+            <MessageCircle size={14} />
+            {isRealManager ? '문의함' : '문의'}
           </button>
         )}
       </div>
@@ -2632,15 +2541,14 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                 width: '38px',
                 height: '38px',
                 borderRadius: '50%',
-                background: 'linear-gradient(135deg, #1e3a8a 0%, #2563eb 100%)',
-                color: 'white',
+                background: 'var(--color-primary-light)',
+                color: 'var(--color-primary)',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
                 fontSize: '14px',
                 fontWeight: '800',
-                flexShrink: 0,
-                boxShadow: '0 2px 5px rgba(37, 99, 235, 0.2)'
+                flexShrink: 0
               }}>
                 {user.name.slice(0, 1)}
               </div>
@@ -2704,14 +2612,14 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                   style={{
                     fontSize: '11.5px',
                     padding: '5px 11px',
-                    background: '#f5f3ff',
-                    color: '#6366f1',
-                    border: '1px solid #c7d2fe',
+                    background: 'var(--color-card-subtle)',
+                    color: 'var(--color-text-sub)',
+                    border: 'none',
                     fontWeight: '700',
                     display: 'flex',
                     alignItems: 'center',
                     gap: '4px',
-                    borderRadius: '8px',
+                    borderRadius: '999px',
                     cursor: 'pointer'
                   }}
                 >
@@ -2727,14 +2635,14 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                   style={{
                     fontSize: '11.5px',
                     padding: '5px 11px',
-                    background: '#ecfdf5',
-                    color: '#059669',
-                    border: '1px solid #a7f3d0',
+                    background: 'var(--color-card-subtle)',
+                    color: 'var(--color-text-sub)',
+                    border: 'none',
                     fontWeight: '700',
                     display: 'flex',
                     alignItems: 'center',
                     gap: '4px',
-                    borderRadius: '8px',
+                    borderRadius: '999px',
                     cursor: 'pointer'
                   }}
                 >
@@ -2956,11 +2864,10 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                     key={`active-sched-${sched.id}`}
                     style={{
                       background: '#ffffff',
-                      border: '1.5px solid #d1fae5',
-                      borderLeft: '5px solid #10b981',
-                      borderRadius: '12px',
-                      padding: '14px 16px',
-                      boxShadow: '0 3px 10px rgba(16, 185, 129, 0.08)',
+                      border: '1px solid var(--color-border)',
+                      borderRadius: 'var(--radius-lg)',
+                      padding: '16px',
+                      boxShadow: 'var(--shadow-sm)',
                       display: 'flex',
                       flexDirection: 'column',
                       gap: '10px'
@@ -2970,11 +2877,11 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
                       <div>
                         <span style={{
-                          background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
-                          color: '#ffffff',
-                          fontSize: '11px',
-                          fontWeight: '800',
-                          padding: '2px 8px',
+                          background: 'var(--color-primary-light)',
+                          color: 'var(--color-primary)',
+                          fontSize: '11.5px',
+                          fontWeight: '700',
+                          padding: '3px 8px',
                           borderRadius: '6px',
                           display: 'inline-flex',
                           alignItems: 'center',
@@ -2982,9 +2889,9 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                           marginBottom: '4px'
                         }}>
                           <Calendar size={12} />
-                          <span>다가오는 모임 일정</span>
+                          <span>다가오는 모임</span>
                         </span>
-                        <h3 style={{ fontSize: '15.5px', fontWeight: '800', color: '#064e3b', margin: '2px 0 0' }}>
+                        <h3 style={{ fontSize: '16px', fontWeight: '700', color: 'var(--color-text-main)', margin: '4px 0 0', letterSpacing: '-0.02em' }}>
                           {sched.title}
                         </h3>
                       </div>
@@ -2994,21 +2901,8 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                           type="button"
                           onClick={() => handleToggleAttendance(sched.id)}
                           aria-disabled={isFull}
-                          className={isAttending ? 'btn btn-sm btn-outline-danger' : 'btn btn-sm btn-primary'}
-                          style={{
-                            fontSize: '11.5px',
-                            padding: '5px 12px',
-                            borderRadius: '20px',
-                            fontWeight: '800',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '4px',
-                            background: isAttending ? '#fef2f2' : isFull ? '#e2e8f0' : '#10b981',
-                            color: isAttending ? '#dc2626' : isFull ? '#64748b' : '#ffffff',
-                            border: isAttending ? '1.5px solid #f87171' : 'none',
-                            cursor: isFull ? 'not-allowed' : 'pointer',
-                            boxShadow: isAttending ? '0 1px 3px rgba(220, 38, 38, 0.1)' : '0 1px 3px rgba(16, 185, 129, 0.2)'
-                          }}
+                          className={`attend-btn ${isAttending ? 'on' : isFull ? 'full' : ''}`}
+                          style={{ display: 'flex', alignItems: 'center', gap: '4px', cursor: isFull ? 'not-allowed' : 'pointer' }}
                           disabled={attendingScheduleId === sched.id || isFull}
                         >
                           {attendingScheduleId === sched.id ? (
@@ -3028,8 +2922,18 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                         {isHost && (
                           <button
                             type="button"
+                            onClick={() => openEditSchedule(sched)}
+                            style={{ background: 'none', border: 'none', color: 'var(--color-text-muted)', cursor: 'pointer', padding: '4px' }}
+                            title="일정 수정"
+                          >
+                            <Edit3 size={15} />
+                          </button>
+                        )}
+                        {isHost && (
+                          <button
+                            type="button"
                             onClick={() => handleDeleteSchedule(sched.id)}
-                            style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', padding: '4px' }}
+                            style={{ background: 'none', border: 'none', color: 'var(--color-text-light)', cursor: 'pointer', padding: '4px' }}
                             title="일정 삭제"
                           >
                             <Trash2 size={15} />
@@ -3043,22 +2947,22 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                       display: 'grid',
                       gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
                       gap: '6px',
-                      background: '#f8fafc',
-                      padding: '8px 12px',
-                      borderRadius: '8px',
-                      fontSize: '12px',
-                      color: '#334155'
+                      background: 'var(--color-card-subtle)',
+                      padding: '10px 12px',
+                      borderRadius: 'var(--radius-sm)',
+                      fontSize: '12.5px',
+                      color: 'var(--color-text-sub)'
                     }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <Clock size={13} color="#10b981" />
-                        <span style={{ fontWeight: '700' }}>{sched.event_date}</span>
+                        <Clock size={13} color="var(--color-text-muted)" />
+                        <span style={{ fontWeight: '600', color: 'var(--color-text-main)' }}>{sched.event_date}</span>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <MapPin size={13} color="#ef4444" />
+                        <MapPin size={13} color="var(--color-text-muted)" />
                         <span>{sched.location}</span>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <DollarSign size={13} color="#f59e0b" />
+                        <Wallet size={13} color="var(--color-text-muted)" />
                         <span>{sched.fee_info || '무료'}</span>
                       </div>
                     </div>
@@ -3073,15 +2977,8 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                           attendees.map((a: any, idx: number) => (
                             <span
                               key={a.userId || idx}
-                              style={{
-                                background: '#ecfdf5',
-                                color: '#065f46',
-                                fontSize: '11px',
-                                padding: '2px 7px',
-                                borderRadius: '10px',
-                                fontWeight: '700',
-                                border: '1px solid #a7f3d0'
-                              }}
+                              className="chip"
+                              style={{ fontSize: '11.5px', padding: '2px 8px' }}
                             >
                               {a.user_name || a.userName} {(a.user_cell || a.cellName) ? `(${a.user_cell || a.cellName})` : ''}
                             </span>
@@ -3321,14 +3218,13 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
       {/* MODAL 2: CREATE SCHEDULE MODAL (Popup Modal) */}
       {showSchedModal && (
         <div className="modal-overlay">
-          <div className="modal-content animate-fade-in" style={{ maxWidth: '420px', padding: '20px' }}>
+          <div className="modal-content animate-fade-in" style={{ maxWidth: '420px', padding: '22px', maxHeight: '92vh', overflowY: 'auto' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
-              <h3 style={{ fontSize: '16px', fontWeight: '800', margin: 0, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <Calendar size={18} color="#10b981" />
-                📅 새 모임 일정 등록
+              <h3 style={{ fontSize: '18px', fontWeight: '800', margin: 0, letterSpacing: '-0.02em' }}>
+                {editingSchedId ? '모임 일정 수정' : '새 모임 일정'}
               </h3>
-              <button onClick={() => setShowSchedModal(false)} style={{ background: 'none', border: 'none', cursor: 'pointer' }}>
-                <X size={18} />
+              <button type="button" className="icon-btn" onClick={closeScheduleModal} aria-label="닫기">
+                <X size={20} />
               </button>
             </div>
 
@@ -3413,12 +3309,17 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                 />
               </div>
 
-              <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '6px' }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setShowSchedModal(false)}>
+              <label className="check-row">
+                <input type="checkbox" checked={schedNotify} onChange={(e) => setSchedNotify(e.target.checked)} />
+                <span>카카오톡 채널로 {editingSchedId ? '변경 사항' : '새 모임'} 알리기</span>
+              </label>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: '8px', marginTop: '4px' }}>
+                <button type="button" className="btn btn-secondary" onClick={closeScheduleModal}>
                   취소
                 </button>
-                <button type="submit" className="btn btn-primary" style={{ background: '#10b981' }}>
-                  일정 등록하기
+                <button type="submit" className="btn btn-primary">
+                  {editingSchedId ? '수정 저장' : '일정 등록'}
                 </button>
               </div>
             </form>

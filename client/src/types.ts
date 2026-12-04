@@ -256,3 +256,51 @@ export interface MultiClubAnalyticsSummary {
 }
 
 
+
+// 총무↔구성원 1:1 메시지. side는 보는 사람이 그 대화에서 구성원(member)인지 총무(manager)인지.
+export interface MessageThread {
+  id: string;
+  club_id: number;
+  club_name: string;
+  club_icon: string;
+  manager_names?: string;
+  member_id: number;
+  member_name: string;
+  member_cell: string;
+  last_message: string;
+  last_at: string;
+  last_sender_side: 'member' | 'manager' | '';
+  side: 'member' | 'manager';
+  unread: number;
+}
+
+export interface MessageItem {
+  id: number;
+  sender_id: number;
+  sender_name: string;
+  sender_side: 'member' | 'manager';
+  content: string;
+  created_at: string;
+  via?: 'web' | 'kakao';
+  pending?: boolean;
+}
+
+export interface MessageClubOption {
+  id: number;
+  name: string;
+  icon: string;
+  manager_names: string;
+  has_managers: boolean;
+  is_manager: boolean;
+}
+
+export interface KakaoStatus {
+  enabled: boolean;
+  notify_enabled: boolean;
+  channel_url: string;
+  channel_name: string;
+  linked: boolean;
+  linked_at: string | null;
+  notify_schedules: boolean;
+  notify_messages: boolean;
+}

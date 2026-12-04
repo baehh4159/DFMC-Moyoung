@@ -9,6 +9,7 @@ import { ServerAdminPage } from './pages/ServerAdminPage';
 import { HeadAdminPage } from './pages/HeadAdminPage';
 import { ClubDetailPage } from './pages/ClubDetailPage';
 import { ShareButton } from './components/ShareButton';
+import { MessagesSheet } from './components/MessagesSheet';
 
 interface RouteState {
   page: 'login' | 'lobby' | 'club-detail' | 'head-admin' | 'server-admin';
@@ -70,6 +71,9 @@ export function App() {
     () => initialRoute.current.tab || 'talk'
   );
   const [showMyInfoModal, setShowMyInfoModal] = useState<boolean>(false);
+  // 1:1 메시지 창. clubId가 있으면 그 모영 대화(구성원)나 문의함(총무)으로 연다.
+  const [messagesOpen, setMessagesOpen] = useState<{ clubId: number | null } | null>(null);
+  const [unread, setUnread] = useState(0);
 
   // References to access latest values in popstate callback
   const userRef = useRef(user);
@@ -192,6 +196,20 @@ export function App() {
     }
   }, []);
 
+  // 안 읽은 메시지 수. 앱으로 돌아올 때와 1분마다 조용히 확인한다(게스트 제외).
+  const canMessage = Boolean(user && user.role !== 'guest' && !user.is_guest);
+  useEffect(() => {
+    if (!canMessage) { setUnread(0); return; }
+    const check = () => {
+      if (document.visibilityState !== 'visible') return;
+      fetch('/api/messages/unread').then(r => r.ok ? r.json() : null).then(d => { if (d) setUnread(Number(d.unread) || 0); }).catch(() => {});
+    };
+    check();
+    const timer = window.setInterval(check, 60000);
+    document.addEventListener('visibilitychange', check);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', check); };
+  }, [canMessage, user?.username]);
+
   const handleLoginSuccess = (newUser: User, newToken: string) => {
     setUser(newUser);
     setToken(newToken);
@@ -308,6 +326,8 @@ export function App() {
           onNavigate={handleNavigate}
           onLogout={handleLogout}
           onOpenMyInfo={handleOpenMyInfo}
+          unread={unread}
+          onOpenMessages={canMessage ? () => setMessagesOpen({ clubId: null }) : undefined}
         />
       )}
 
@@ -325,6 +345,7 @@ export function App() {
             user={user}
             initialTab={selectedClubTab}
             onBackToLobby={handleBackToLobby}
+            onOpenMessages={(clubId: number) => setMessagesOpen({ clubId })}
           />
         ) : (
           <LobbyPage key={(user?.username || 'anonymous') + ':' + lobbyRefresh}
@@ -346,6 +367,15 @@ export function App() {
             setUser(updatedUser);
             if (newToken) setToken(newToken);
           }}
+        />
+      )}
+
+      {messagesOpen && user && canMessage && (
+        <MessagesSheet
+          user={user}
+          focusClubId={messagesOpen.clubId}
+          onClose={() => setMessagesOpen(null)}
+          onUnreadChange={setUnread}
         />
       )}
 

@@ -1,6 +1,6 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { User } from '../types';
-import { Server, LogOut, Settings, User as UserIcon } from 'lucide-react';
+import { Server, LogOut, Settings, User as UserIcon, MessageCircle, Home } from 'lucide-react';
 
 interface HeaderProps {
   user: User | null;
@@ -8,155 +8,111 @@ interface HeaderProps {
   onNavigate: (page: string) => void;
   onLogout: () => void;
   onOpenMyInfo: () => void;
+  unread?: number;
+  onOpenMessages?: () => void;
 }
 
-export const Header: React.FC<HeaderProps> = ({ user, currentPage, onNavigate, onLogout, onOpenMyInfo }) => {
+const ROLE_LABEL: Record<string, string> = {
+  server_admin: '서버관리자',
+  head_admin: '전체 관리자',
+  media_admin: '미디어관리자',
+  guest: '게스트',
+};
+
+export const Header: React.FC<HeaderProps> = ({ user, currentPage, onNavigate, onLogout, onOpenMyInfo, unread = 0, onOpenMessages }) => {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const close = (e: MouseEvent) => { if (!menuRef.current?.contains(e.target as Node)) setMenuOpen(false); };
+    document.addEventListener('mousedown', close);
+    return () => document.removeEventListener('mousedown', close);
+  }, [menuOpen]);
+
+  const brand = (
+    <div className="app-brand" onClick={() => onNavigate('lobby')} title="홈으로 이동">
+      <div className="brand-icon">모</div>
+      <div className="brand-text">
+        <span className="brand-name">모영</span>
+        <span className="brand-sub">둔산제일교회</span>
+      </div>
+    </div>
+  );
+
   if (!user) {
     return (
       <header className="app-header">
-        <div 
-          className="app-brand" 
-          style={{ cursor: 'pointer' }} 
-          onClick={() => onNavigate('lobby')}
-          title="홈으로 이동"
-        >
-          <div className="brand-icon">모</div>
-          <div>
-            <div style={{ fontSize: '16px', fontWeight: '900', lineHeight: 1.1, color: '#1e3a8a' }}>모영</div>
-            <div style={{ fontSize: '10.5px', color: 'var(--color-primary)', fontWeight: '700' }}>둔산제일교회</div>
-          </div>
-        </div>
-
-        <div className="header-actions">
-          <button
-            className="btn btn-sm btn-primary"
-            onClick={() => onNavigate('login')}
-            style={{
-              padding: '6px 14px',
-              borderRadius: '8px',
-              fontSize: '12px',
-              fontWeight: '700',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '4px'
-            }}
-          >
-            로그인
-          </button>
-        </div>
+        {brand}
+        <button className="btn btn-sm btn-primary" onClick={() => onNavigate('login')} style={{ padding: '8px 14px' }}>
+          로그인
+        </button>
       </header>
     );
   }
 
+  const isGuest = user.role === 'guest' || user.is_guest;
+  const isAdminPage = currentPage === 'head-admin' || currentPage === 'server-admin';
+  const pick = (action: () => void) => () => { setMenuOpen(false); action(); };
+
   return (
     <header className="app-header">
-      <div 
-        className="app-brand" 
-        style={{ cursor: 'pointer' }} 
-        onClick={() => onNavigate('lobby')}
-        title="홈으로 이동"
-      >
-        <div className="brand-icon">모</div>
-        <div>
-          <div style={{ fontSize: '16px', fontWeight: '900', lineHeight: 1.1, color: '#1e3a8a' }}>모영</div>
-          <div style={{ fontSize: '10.5px', color: 'var(--color-primary)', fontWeight: '700' }}>둔산제일교회</div>
-        </div>
-      </div>
+      {brand}
 
       <div className="header-actions">
-        {/* User Badge (Display only - not clickable) */}
-        <div 
-          style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '3px', cursor: 'default' }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px' }}>
-            <span style={{ fontWeight: '800', color: 'var(--color-text-main)', textAlign: 'center', lineHeight: 1.15 }}>
-              {user.name}
-            </span>
-            <span style={{ color: 'var(--color-text-light)', fontSize: '11px', whiteSpace: 'nowrap' }}>({user.cell_name})</span>
-          </div>
-          
-          <div style={{ display: 'flex', gap: '4px' }}>
-            {user.role === 'server_admin' && (
-              <span className="badge badge-server" style={{ padding: '2px 6px', fontSize: '10px', whiteSpace: 'nowrap' }}>서버관리자</span>
-            )}
-            {user.role === 'head_admin' && (
-              <span className="badge badge-admin" style={{ padding: '2px 6px', fontSize: '10px', whiteSpace: 'nowrap' }}>전체 관리자</span>
-            )}
-            {user.role === 'media_admin' && (
-              <span className="badge" style={{ background: '#ede9fe', color: '#6d28d9', border: '1px solid #ddd6fe', padding: '2px 6px', fontSize: '10px', whiteSpace: 'nowrap' }}>미디어관리자</span>
-            )}
-            {user.role === 'guest' && (
-              <span className="badge" style={{ background: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', padding: '2px 6px', fontSize: '10px', fontWeight: '800', whiteSpace: 'nowrap' }}>게스트</span>
-            )}
-            {user.role === 'member' && user.leader_clubs && user.leader_clubs.length > 0 && (
-              <span className="badge" style={{ background: '#0f172a', color: '#ffffff', fontSize: '10px', padding: '2px 6px', borderRadius: '8px', fontWeight: '800', whiteSpace: 'nowrap' }}>
-                {user.leader_clubs[0]} 총무
-              </span>
-            )}
-          </div>
-        </div>
+        {isAdminPage && (
+          <button className="icon-btn" onClick={() => onNavigate('lobby')} title="홈으로">
+            <Home size={20} />
+          </button>
+        )}
+        {!isGuest && onOpenMessages && (
+          <button className="icon-btn" onClick={onOpenMessages} title="메시지" aria-label={unread ? `메시지 ${unread}개 안 읽음` : '메시지'}>
+            <MessageCircle size={21} />
+            {unread > 0 && <span className="dot-badge">{unread > 99 ? '99+' : unread}</span>}
+          </button>
+        )}
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          {/* My Info (Hidden for Guest) */}
-          {user.role !== 'guest' && (
-            <button
-              className="btn btn-sm btn-secondary"
-              onClick={onOpenMyInfo}
-              title="내 정보 및 소속 셀 변경"
-              style={{
-                padding: '5px 8px',
-                borderRadius: '8px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '4px',
-                fontSize: '11.5px',
-                fontWeight: '700',
-                background: '#f8fafc',
-                border: '1px solid var(--color-border)',
-                whiteSpace: 'nowrap'
-              }}
-            >
-              <UserIcon size={14} color="var(--color-primary)" />
-              <span>내 정보</span>
-            </button>
-          )}
+        <div ref={menuRef} style={{ position: 'relative' }}>
+          <button
+            className="icon-btn"
+            onClick={() => setMenuOpen(v => !v)}
+            title="내 메뉴"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+          >
+            <span className={`avatar ${isGuest ? 'muted' : ''}`}>{(user.name || '?').slice(0, 1)}</span>
+          </button>
 
-          {/* Head Admin & Media Admin Button */}
-          {(user.role === 'head_admin' || user.role === 'media_admin') && (
-            <button
-              className={`btn btn-sm ${currentPage === 'head-admin' ? 'btn-secondary' : 'btn-admin'}`}
-              onClick={() => onNavigate(currentPage === 'head-admin' ? 'lobby' : 'head-admin')}
-              title="관리 창"
-              style={{ padding: '5px 10px', borderRadius: '8px', whiteSpace: 'nowrap' }}
-            >
-              <Settings size={14} />
-              <span>{currentPage === 'head-admin' ? '홈으로' : '관리'}</span>
-            </button>
-          )}
-
-          {/* Server Admin Button */}
-          {user.role === 'server_admin' && (
-            <button
-              className={`btn btn-sm ${currentPage === 'server-admin' ? 'btn-secondary' : 'btn-primary'}`}
-              onClick={() => onNavigate(currentPage === 'server-admin' ? 'lobby' : 'server-admin')}
-              style={{ padding: '5px 9px', borderRadius: '8px', whiteSpace: 'nowrap' }}
-            >
-              <Server size={14} />
-              <span>{currentPage === 'server-admin' ? '홈' : '서버창'}</span>
-            </button>
+          {menuOpen && (
+            <div className="menu-pop" role="menu">
+              <div className="menu-pop-head">
+                <div className="menu-pop-name">{user.name}</div>
+                <div className="menu-pop-sub">
+                  {user.cell_name}
+                  {ROLE_LABEL[user.role] ? ` · ${ROLE_LABEL[user.role]}` : ''}
+                </div>
+              </div>
+              {!isGuest && (
+                <button className="menu-item" role="menuitem" onClick={pick(onOpenMyInfo)}>
+                  <UserIcon size={17} /> 내 정보 · 카카오톡 알림
+                </button>
+              )}
+              {(user.role === 'head_admin' || user.role === 'media_admin') && (
+                <button className="menu-item" role="menuitem" onClick={pick(() => onNavigate(currentPage === 'head-admin' ? 'lobby' : 'head-admin'))}>
+                  <Settings size={17} /> {currentPage === 'head-admin' ? '홈으로' : '관리'}
+                </button>
+              )}
+              {user.role === 'server_admin' && (
+                <button className="menu-item" role="menuitem" onClick={pick(() => onNavigate(currentPage === 'server-admin' ? 'lobby' : 'server-admin'))}>
+                  <Server size={17} /> {currentPage === 'server-admin' ? '홈으로' : '서버창'}
+                </button>
+              )}
+              <button className="menu-item danger" role="menuitem" onClick={pick(onLogout)}>
+                <LogOut size={17} /> 로그아웃
+              </button>
+            </div>
           )}
         </div>
-
-        {/* Logout Button */}
-        <button
-          className="btn btn-sm btn-secondary"
-          onClick={onLogout}
-          title="로그아웃"
-          style={{ padding: '6px 8px', color: 'var(--color-text-muted)', border: 'none', background: 'transparent' }}
-        >
-          <LogOut size={16} />
-        </button>
       </div>
     </header>
   );

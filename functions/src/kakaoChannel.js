@@ -1,0 +1,343 @@
+import { randomInt, createHash, timingSafeEqual } from 'node:crypto';
+import { OUTBOX } from './kakaoOutbox.js';
+import { listThreads, readThread, sendMessage, managesClub } from './messages.js';
+import { limitRequests } from './legacyAuth.js';
+
+// 카카오톡 채널 연동.
+// - 계정 연결: 웹에서 받은 6자리 번호를 채널 대화창에 "연결 123456"으로 보내면 봇 사용자 키와 회원을 잇는다.
+// - 채널 대화(오픈빌더 스킬): 메시지 확인·답장, 총무 문의, 다가오는 일정.
+// - 알림(오픈빌더 이벤트 API): 모임 등록·변경·취소, 1:1 메시지. 채널 친구에게만 간다.
+// 설정은 Secret MOYOUNG_KAKAO_CONFIG(JSON): botId, restApiKey, skillKey, eventName, channelUrl, channelName, siteUrl.
+const LINKS = 'kakao_links', CODES = '_kakaoLinkCodes';
+const CODE_MS = 10 * 60000, REPLY_MS = 30 * 60000;
+const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
+const isGuest = user => user?.role === 'guest' || Boolean(user?.is_guest);
+const squash = value => String(value ?? '').replace(/\s+/g, '').replace(/모영$/, '');
+const cut = (text, max) => text.length > max ? text.slice(0, max - 1) + '…' : text;
+
+export function readKakaoConfig(raw) {
+  try { return typeof raw === 'string' ? JSON.parse(raw || '{}') : raw || {}; } catch { return {}; }
+}
+const siteOf = config => String(config.siteUrl || 'https://dfmc-moyoung.com').replace(/\/$/, '');
+export const publicInfo = config => ({
+  enabled: Boolean(config.skillKey), notify_enabled: Boolean(config.botId && config.restApiKey),
+  channel_url: typeof config.channelUrl === 'string' ? config.channelUrl : '', channel_name: config.channelName || '모영 카카오톡 채널',
+});
+
+async function linkOf(db, username) {
+  const snap = await db.collection(LINKS).doc(username).get();
+  return snap.exists ? snap.data() : null;
+}
+
+// ---------------------------------------------------------------------------
+// 웹(로그인 회원) API: /api/kakao/status, /link-code, /settings, /unlink
+// ---------------------------------------------------------------------------
+export async function handleKakaoApi(db, path, method, body, user, config) {
+  if (!user || isGuest(user)) fail(403, '게스트는 카카오톡 알림을 쓸 수 없습니다.');
+  const username = user.username;
+  if (path === '/api/kakao/status' && method === 'GET') {
+    const link = await linkOf(db, username);
+    return { ...publicInfo(config), linked: Boolean(link), linked_at: link?.linked_at ?? null,
+      notify_schedules: link ? link.notify_schedules !== false : true, notify_messages: link ? link.notify_messages !== false : true };
+  }
+  if (path === '/api/kakao/link-code' && method === 'POST') {
+    if (!config.skillKey) fail(503, '카카오톡 채널 연결이 아직 준비되지 않았습니다.');
+    const old = await db.collection(CODES).where('username', '==', username).get();
+    await Promise.all(old.docs.map(d => d.ref.delete()));
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const code = String(randomInt(100000, 1000000));
+      const expiresAt = new Date(Date.now() + CODE_MS);
+      const created = await db.collection(CODES).doc(code).create({ username, user_id: user.id, expiresAt }).then(() => true, error => {
+        if (error.code === 6) return false;
+        throw error;
+      });
+      if (created) return { code, expires_at: expiresAt.toISOString(), ...publicInfo(config) };
+    }
+    fail(503, '잠시 후 다시 시도해 주세요.');
+  }
+  if (path === '/api/kakao/settings' && method === 'POST') {
+    const ref = db.collection(LINKS).doc(username);
+    if (!(await ref.get()).exists) fail(400, '카카오톡 채널을 먼저 연결해 주세요.');
+    const update = {};
+    for (const key of ['notify_schedules', 'notify_messages']) if (typeof body?.[key] === 'boolean') update[key] = body[key];
+    if (!Object.keys(update).length) fail(400, '변경할 알림 설정을 확인해 주세요.');
+    await ref.update(update);
+    return { message: '알림 설정을 저장했습니다.', ...update };
+  }
+  if (path === '/api/kakao/unlink' && method === 'POST') {
+    await db.collection(LINKS).doc(username).delete();
+    return { message: '카카오톡 연결을 해제했습니다.' };
+  }
+  fail(404, '요청을 찾을 수 없습니다.');
+}
+
+// ---------------------------------------------------------------------------
+// 채널 대화창(오픈빌더 스킬). 폴백 블록에 스킬을 연결해 모든 입력을 받는다. 5초 안에 답해야 한다.
+// ---------------------------------------------------------------------------
+const quick = labels => labels.slice(0, 10).map(item => typeof item === 'string'
+  ? { label: cut(item, 14), action: 'message', messageText: item }
+  : { label: cut(item.label, 14), action: 'message', messageText: item.text });
+export const skillText = (text, replies = []) => ({ version: '2.0', template: {
+  outputs: [{ simpleText: { text: cut(text, 1000) } }], ...(replies.length ? { quickReplies: quick(replies) } : {}) } });
+const MENU = ['메시지', '문의', '일정', '도움말'];
+const HELP = [
+  '모영 카카오톡 채널입니다.',
+  '· 메시지: 받은 1:1 메시지 보기',
+  '· 문의: 모영 총무에게 문의하기',
+  '· 일정: 다가오는 모임 보기',
+  '· 알림 끄기 / 알림 켜기',
+  '· 연결 해제',
+].join('\n');
+
+const sameKey = (a, b) => {
+  const left = Buffer.from(String(a || '')), right = Buffer.from(String(b || ''));
+  return left.length === right.length && left.length > 0 && timingSafeEqual(left, right);
+};
+
+async function linkByBotKey(db, botUserKey) {
+  const snap = await db.collection(LINKS).where('bot_user_key', '==', botUserKey).limit(1).get();
+  return snap.docs[0] ?? null;
+}
+
+async function connect(db, code, botUserKey, plusfriendUserKey) {
+  const ref = db.collection(CODES).doc(code);
+  const result = await db.runTransaction(async tx => {
+    const snap = await tx.get(ref);
+    const data = snap.data();
+    if (!data || data.expiresAt.toMillis() <= Date.now()) return null;
+    tx.delete(ref);
+    return data;
+  });
+  if (!result) return skillText('연결 번호가 맞지 않거나 만료되었습니다. 모영 > 내 정보 > 카카오톡 알림에서 새 번호를 받아 주세요.');
+  const profile = await db.collection('users').doc(result.username).get();
+  if (!profile.exists || profile.data().disabled || isGuest(profile.data())) return skillText('연결할 회원을 찾을 수 없습니다.');
+  // 카카오 계정 하나는 회원 하나에만 연결한다.
+  const others = await db.collection(LINKS).where('bot_user_key', '==', botUserKey).get();
+  const batch = db.batch();
+  others.docs.filter(d => d.id !== result.username).forEach(d => batch.delete(d.ref));
+  batch.set(db.collection(LINKS).doc(result.username), {
+    username: result.username, user_id: profile.data().id, bot_user_key: botUserKey, plusfriend_user_key: plusfriendUserKey || '',
+    linked_at: new Date().toISOString(), notify_schedules: true, notify_messages: true, reply_to: null, last_list: [],
+  });
+  await batch.commit();
+  return skillText(`${profile.data().name}님, 모영 계정과 연결되었습니다. 새 모임과 1:1 메시지를 이 대화방으로 알려 드립니다.`, MENU);
+}
+
+const sideLabel = (thread) => thread.side === 'member'
+  ? `${thread.club_name} 총무`
+  : `${thread.member_name}${thread.member_cell ? `(${thread.member_cell})` : ''}`;
+
+async function showThreads(db, linkRef, user) {
+  const { threads } = await listThreads(db, user);
+  if (!threads.length) return skillText('아직 주고받은 메시지가 없습니다. 총무에게 물어볼 것이 있으면 "문의"를 눌러 주세요.', ['문의', '일정']);
+  const top = [...threads].sort((a, b) => Number(b.unread > 0) - Number(a.unread > 0)).slice(0, 5);
+  await linkRef.update({ last_list: top.map(t => ({ club_id: t.club_id, member_id: t.member_id, side: t.side })) });
+  const lines = top.map((t, i) => `${i + 1}. [${t.club_name}] ${sideLabel(t)}${t.unread ? ` · 새 메시지 ${t.unread}` : ''}\n   ${cut(t.last_message || '', 40)}`);
+  return skillText(['메시지함', ...lines, '', '번호를 누르면 대화를 엽니다.'].join('\n'), [...top.map((_, i) => `대화 ${i + 1}`), '문의']);
+}
+
+async function openThread(db, linkRef, user, target) {
+  const { thread, messages } = await readThread(db, user, target.club_id, target.side === 'manager' ? target.member_id : undefined);
+  await linkRef.update({ reply_to: { club_id: thread.club_id, member_id: thread.member_id, side: thread.side, until: Date.now() + REPLY_MS } });
+  const recent = messages.slice(-5).map(m => `${m.sender_side === 'manager' ? `${m.sender_name}(총무)` : m.sender_name}: ${cut(m.content, 120)}`);
+  const title = thread.side === 'member' ? `[${thread.club_name}] 총무와의 대화` : `[${thread.club_name}] ${sideLabel(thread)}`;
+  return skillText([title, ...(recent.length ? recent : ['아직 메시지가 없습니다.']), '', '이 대화방에 바로 입력하면 보내집니다(30분).'].join('\n'), ['대화 닫기', '메시지']);
+}
+
+async function upcoming(db, config) {
+  const now = Date.now();
+  const [schedules, clubs] = await Promise.all([
+    db.collection('club_schedules').where('endsAtMs', '>', now).get(),
+    db.collection('clubs').get(),
+  ]);
+  const clubMap = new Map(clubs.docs.map(d => [String(d.data().id ?? d.id), d.data()]));
+  // 홈과 같이 모영마다 가장 임박한 1개만 보여 준다.
+  const byClub = new Map();
+  for (const d of schedules.docs) {
+    const s = d.data(), key = String(s.club_id);
+    if (!clubMap.has(key)) continue;
+    if (!byClub.has(key) || Number(s.startsAtMs) < Number(byClub.get(key).startsAtMs)) byClub.set(key, s);
+  }
+  const list = [...byClub.values()].sort((a, b) => Number(a.startsAtMs) - Number(b.startsAtMs)).slice(0, 5);
+  if (!list.length) return skillText('지금 모집 중인 모임이 없습니다.', MENU);
+  const lines = list.map(s => `· [${clubMap.get(String(s.club_id))?.name ?? ''}] ${s.title}\n  ${s.event_date}${s.location ? ` · ${s.location}` : ''}`);
+  return skillText(['다가오는 모임', ...lines, '', `참석 신청: ${siteOf(config)}`].join('\n'), MENU);
+}
+
+export async function handleKakaoSkill(db, body, config, providedKey) {
+  if (!config.skillKey) fail(503, '카카오톡 채널 연동이 설정되지 않았습니다.');
+  if (!sameKey(providedKey, config.skillKey)) fail(403, '허용되지 않은 요청입니다.');
+  const request = body?.userRequest ?? {};
+  const botUserKey = String(request.user?.id ?? '');
+  if (!botUserKey || botUserKey.length > 100) fail(400, '사용자 정보를 확인할 수 없습니다.');
+  const plusfriendUserKey = String(request.user?.properties?.plusfriendUserKey ?? '');
+  try {
+    await limitRequests(db, 'kakao:' + createHash('sha256').update(botUserKey).digest('hex'), 60, 60000);
+    return await converse(db, request, config, botUserKey, plusfriendUserKey);
+  } catch (error) {
+    // 스킬은 항상 말풍선으로 답한다. 업무 오류 문구만 보여 주고 나머지는 감춘다.
+    if (error?.status && error.status < 500) return skillText(error.message, MENU);
+    console.error('Kakao skill error', error);
+    return skillText('잠시 후 다시 시도해 주세요.', MENU);
+  }
+}
+
+async function converse(db, request, config, botUserKey, plusfriendUserKey) {
+  const raw = String(request.utterance ?? '').trim();
+  const said = raw.replace(/\s+/g, ' ');
+  const connectMatch = said.match(/^연결\s?(\d{6})$/);
+  if (connectMatch) return connect(db, connectMatch[1], botUserKey, plusfriendUserKey);
+  const linkDoc = await linkByBotKey(db, botUserKey);
+  if (!linkDoc) return skillText('먼저 모영 계정을 연결해 주세요.\n모영 웹 > 내 정보 > 카카오톡 알림에서 연결 번호를 받은 뒤 "연결 123456"처럼 보내 주세요.'
+    + `\n${siteOf(config)}`);
+  const link = linkDoc.data();
+  const profile = await db.collection('users').doc(link.username).get();
+  const user = profile.exists ? { ...profile.data(), username: profile.id } : null;
+  if (!user || user.disabled || isGuest(user) || user.id !== link.user_id) {
+    await linkDoc.ref.delete();
+    return skillText('연결된 회원 정보를 찾을 수 없어 연결을 해제했습니다. 다시 연결해 주세요.');
+  }
+  const send = async (target, content) => {
+    await sendMessage(db, user, target.club_id, { content, member_id: target.side === 'manager' ? target.member_id : undefined }, 'kakao');
+    await linkDoc.ref.update({ reply_to: { ...target, until: Date.now() + REPLY_MS } });
+    const club = (await db.collection('clubs').doc(String(target.club_id)).get()).data();
+    const to = target.side === 'manager' ? '구성원에게' : `${club?.name ?? ''} 총무에게`;
+    return skillText(`${to} 보냈습니다. 이어서 입력하면 같은 대화로 보내집니다.`, ['대화 닫기', '메시지']);
+  };
+
+  if (['도움말', '시작', '메뉴', '처음으로'].includes(said)) return skillText(HELP, MENU);
+  if (['메시지', '메시지함', '받은 메시지'].includes(said)) return await showThreads(db, linkDoc.ref, user);
+  const open = said.match(/^대화\s?(\d)$/);
+  if (open) {
+    const target = (link.last_list || [])[Number(open[1]) - 1];
+    if (!target) return skillText('대화 번호를 찾을 수 없습니다. "메시지"를 다시 눌러 주세요.', ['메시지']);
+    return await openThread(db, linkDoc.ref, user, target);
+  }
+  if (said === '대화 닫기') {
+    await linkDoc.ref.update({ reply_to: null });
+    return skillText('대화를 닫았습니다.', MENU);
+  }
+  const reply = raw.match(/^답장\s+([\s\S]+)$/);
+  if (reply) {
+    if (!link.reply_to) return skillText('답장할 대화가 없습니다. "메시지"에서 대화를 먼저 열어 주세요.', ['메시지']);
+    return await send(link.reply_to, reply[1]);
+  }
+  if (said === '문의') {
+    const clubs = (await db.collection('clubs').get()).docs.map(d => d.data())
+      .filter(c => Array.isArray(c.manager_ids ?? c.managerIds) && (c.manager_ids ?? c.managerIds).length && !managesClub(c, user))
+      .sort((a, b) => String(a.name).localeCompare(String(b.name), 'ko'));
+    if (!clubs.length) return skillText('문의할 수 있는 모영이 없습니다.', MENU);
+    return skillText('어느 모영 총무에게 문의할까요?', clubs.map(c => ({ label: c.name, text: `문의 ${c.name}` })));
+  }
+  const ask = said.match(/^문의 (.+)$/);
+  if (ask) {
+    const club = (await db.collection('clubs').get()).docs.map(d => d.data()).find(c => squash(c.name) === squash(ask[1]));
+    if (!club) return skillText('모영 이름을 찾을 수 없습니다. "문의"를 눌러 목록에서 골라 주세요.', ['문의']);
+    if (managesClub(club, user)) return skillText('내가 총무인 모영입니다. "메시지"에서 받은 문의를 확인해 주세요.', ['메시지']);
+    return await openThread(db, linkDoc.ref, user, { club_id: Number(club.id), member_id: Number(user.id), side: 'member' });
+  }
+  if (said === '일정') return await upcoming(db, config);
+  if (said === '알림 끄기' || said === '알림 켜기') {
+    const on = said === '알림 켜기';
+    await linkDoc.ref.update({ notify_schedules: on, notify_messages: on });
+    return skillText(on ? '모임·메시지 알림을 켰습니다.' : '모임·메시지 알림을 껐습니다. 다시 받으려면 "알림 켜기"를 보내 주세요.', MENU);
+  }
+  if (said === '연결 해제') {
+    await linkDoc.ref.delete();
+    return skillText('모영 계정 연결을 해제했습니다.');
+  }
+  // 대화를 연 뒤 30분 안의 일반 입력은 그 대화로 보낸다.
+  if (raw && link.reply_to && Number(link.reply_to.until) > Date.now()) return await send(link.reply_to, raw);
+  return skillText(HELP, MENU);
+}
+
+// ---------------------------------------------------------------------------
+// 알림 발송(이벤트 API). 대기열 문서 하나를 한 번만 처리한다.
+// ---------------------------------------------------------------------------
+// 이벤트 블록의 응답은 관리자센터에서 {{#current.event.data.title}}, text, link로 만든다. 값은 모두 문자열이다.
+export function eventApiSender(config, fetchImpl = fetch) {
+  if (!config.botId || !config.restApiKey) return null;
+  return async (botUserKeys, data) => {
+    let sent = 0, failed = 0;
+    for (let i = 0; i < botUserKeys.length; i += 100) {
+      const chunk = botUserKeys.slice(i, i + 100);
+      try {
+        const response = await fetchImpl(`https://bot-api.kakao.com/v2/bots/${encodeURIComponent(config.botId).replace(/%21/g, '!')}/talk`, {
+          method: 'POST', signal: AbortSignal.timeout(10000),
+          headers: { Authorization: `KakaoAK ${config.restApiKey}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ event: { name: config.eventName || 'moyoung_notice', data }, user: chunk.map(id => ({ type: 'botUserKey', id })) }),
+        });
+        const result = await response.json().catch(() => ({}));
+        if (response.ok && result.status === 'SUCCESS') sent += chunk.length;
+        else {
+          failed += chunk.length;
+          console.error('Kakao event failed', response.status, result.status, String(result.message ?? '').slice(0, 200));
+        }
+      } catch (error) {
+        failed += chunk.length;
+        console.error('Kakao event error', error?.message);
+      }
+    }
+    return { sent, failed };
+  };
+}
+
+async function linksByUserIds(db, ids, flag) {
+  const unique = [...new Set(ids.map(Number).filter(Number.isFinite))];
+  const snaps = await Promise.all(Array.from({ length: Math.ceil(unique.length / 30) }, (_, i) =>
+    db.collection(LINKS).where('user_id', 'in', unique.slice(i * 30, i * 30 + 30)).get()));
+  return snaps.flatMap(s => s.docs).filter(d => d.data()[flag] !== false && d.data().bot_user_key);
+}
+
+function scheduleNotice(item, club, config) {
+  const name = club?.name ?? '모영';
+  const title = { created: `[${name}] 새 모임`, updated: `[${name}] 모임 변경`, cancelled: `[${name}] 모임 취소` }[item.action] ?? `[${name}] 모임 안내`;
+  const lines = [item.title, `일시: ${item.event_date}`];
+  if (item.location) lines.push(`장소: ${item.location}`);
+  if (item.fee_info) lines.push(`회비: ${item.fee_info}`);
+  if (item.max_attendees) lines.push(`모집: ${item.max_attendees}명`);
+  if (item.action === 'updated' && item.changes?.length) lines.push(`변경: ${item.changes.join(', ')}`);
+  if (item.action === 'cancelled') lines.push('신청하신 모임이 취소되었습니다.');
+  return { title, text: cut(lines.join('\n'), 380), link: `${siteOf(config)}/?club=${item.club_id}` };
+}
+
+export async function deliverOutbox(db, id, { send, config = {} }) {
+  const ref = db.collection(OUTBOX).doc(id);
+  const item = await db.runTransaction(async tx => {
+    const snap = await tx.get(ref);
+    if (!snap.exists || snap.data().status !== 'pending') return null;
+    tx.update(ref, { status: 'sending', started_at: new Date().toISOString() });
+    return snap.data();
+  });
+  if (!item) return null;
+  const finish = fields => ref.update({ ...fields, finished_at: new Date().toISOString() }).then(() => fields);
+  try {
+    if (!send) return await finish({ status: 'skipped', reason: 'not_configured' });
+    const club = (await db.collection('clubs').doc(String(item.club_id)).get()).data();
+    let links = [], data;
+    if (item.type === 'schedule') {
+      links = item.action === 'cancelled'
+        ? await linksByUserIds(db, item.attendee_ids || [], 'notify_schedules')
+        : (await db.collection(LINKS).where('notify_schedules', '==', true).get()).docs;
+      data = scheduleNotice(item, club, config);
+    } else if (item.type === 'message') {
+      const toMember = item.sender_side === 'manager';
+      const ids = toMember ? [item.member_id] : (club?.manager_ids ?? club?.managerIds ?? []);
+      links = await linksByUserIds(db, ids, 'notify_messages');
+      const from = toMember ? `${item.sender_name}(총무)` : `${item.sender_name}${item.sender_cell ? `(${item.sender_cell})` : ''}`;
+      data = { title: toMember ? `[${club?.name ?? '모영'}] 총무 메시지` : `[${club?.name ?? '모영'}] 새 문의`,
+        text: cut(`${from}: ${item.content ?? ''}\n\n이 대화방에 바로 입력하면 답장됩니다(30분).`, 380), link: `${siteOf(config)}/?club=${item.club_id}` };
+      // 알림을 받은 사람이 곧바로 답장할 수 있게 대화 대상을 맞춘다.
+      const until = Date.now() + REPLY_MS;
+      await Promise.all(links.map(d => d.ref.update({ reply_to: { club_id: Number(item.club_id), member_id: Number(item.member_id),
+        side: toMember ? 'member' : 'manager', until } })));
+    } else return await finish({ status: 'skipped', reason: 'unknown_type' });
+    const keys = [...new Set(links.filter(d => Number(d.data().user_id) !== Number(item.actor_id ?? item.sender_id)).map(d => d.data().bot_user_key))];
+    if (!keys.length) return await finish({ status: 'skipped', reason: 'no_recipients' });
+    const result = await send(keys, data);
+    return await finish({ status: result.failed && !result.sent ? 'failed' : 'sent', sent: result.sent, failed: result.failed });
+  } catch (error) {
+    console.error('Kakao outbox error', id, error?.message);
+    return finish({ status: 'failed', error: String(error?.message ?? '').slice(0, 200) });
+  }
+}

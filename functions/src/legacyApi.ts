@@ -4,6 +4,8 @@ import { samePerson, isClubManager } from '../lib/identity.js';
 import { saveParticipation, participantsOf, participantsByClub, withParticipants, createWithParticipants } from '../src/participation.js';
 import { parseMoyoungDate, scheduleTimes } from '../src/dateTime.js';
 import { findCell } from '../src/cellName.js';
+import { listThreads, unreadCount, readThread, sendMessage, messageTargets } from '../src/messages.js';
+import { OUTBOX, outboxEntry } from '../src/kakaoOutbox.js';
 import {
   collection,
   doc,
@@ -143,6 +145,16 @@ async function welcomeFor(db: any, user: any, fallback: any) {
   if (!item) return fallback;
   return { welcome_tagline: item.welcome_tagline ?? item.tagline ?? '', welcome_message: item.welcome_message ?? item.message ?? '',
     group_name: item.group_name || '', is_targeted: true };
+}
+
+// 일정 알림은 요청 본문에서 끄지 않는 한 카카오톡 채널 대기열에 남긴다.
+const wantsKakao = (body: any) => body?.notify_kakao !== false && body?.notifyKakao !== false;
+async function queueScheduleNotice(db: any, action: 'created' | 'updated' | 'cancelled', sched: any, actor: any, changes: string[] = [], attendeeIds: number[] = []) {
+  await db.collection(OUTBOX).add(outboxEntry({
+    type: 'schedule', action, club_id: Number(sched.club_id), schedule_id: Number(sched.id), actor_id: actor?.id ?? null,
+    title: sched.title ?? '', event_date: sched.event_date ?? '', location: sched.location ?? '', fee_info: sched.fee_info ?? '',
+    max_attendees: sched.max_attendees ?? null, changes, attendee_ids: attendeeIds,
+  }));
 }
 
 export async function handleLegacyApi(db: any, requestUrl: URL, method: string, body: any, currentUsername: string | null) {
@@ -332,12 +344,24 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
       }
 
       // ----------------------------------------------------
+      // 1:1 MESSAGES (총무↔구성원)
+      // ----------------------------------------------------
+      if (pathname === '/api/messages' && method === 'GET') return makeResponse(await listThreads(db, actor));
+      if (pathname === '/api/messages/unread' && method === 'GET') return makeResponse(await unreadCount(db, actor));
+
+      // ----------------------------------------------------
       // CLUBS ROUTES
       // ----------------------------------------------------
       const clubMatch = pathname.match(/^\/api\/clubs\/(\d+)(.*)$/);
       if (clubMatch) {
         const clubId = Number(clubMatch[1]);
         const subPath = clubMatch[2];
+
+        // 구성원은 총무에게(member_id 없이), 총무는 구성원에게(member_id) 보낸다. 권한은 messages.js에서 확인한다.
+        if (subPath === '/messages' && method === 'POST') return makeResponse(await sendMessage(db, actor, clubId, body));
+        const threadMatch = subPath.match(/^\/messages\/(\d+)$/);
+        if (threadMatch && method === 'GET') return makeResponse(await readThread(db, actor, clubId, threadMatch[1]));
+        if (subPath === '/message-members' && method === 'GET') return makeResponse(await messageTargets(db, actor, clubId));
 
         if(subPath==='/members' && method==='GET') {
           const club=await getDoc(doc(db,'clubs',String(clubId)));
@@ -855,6 +879,7 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
           };
 
           await createWithParticipants(db, 'club_schedules', `sched_${newSched.id}`, newSched, newSched.attendees);
+          if (wantsKakao(body)) await queueScheduleNotice(db, 'created', newSched, user);
           return makeResponse({ message: '일정이 생성되었습니다.', schedule: newSched });
         }
 
@@ -878,10 +903,50 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
           return makeResponse(await saveParticipation(db, 'club_schedules', 'sched_' + schedAttendMatch[1], clubId, currentUsername, body.attending));
         }
 
-        // DELETE /api/clubs/:id/schedules/:schedId
+        // PUT /api/clubs/:id/schedules/:schedId (Edit Schedule)
         const delSchedMatch = subPath.match(/^\/schedules\/(\d+)$/);
+        if (delSchedMatch && method === 'PUT') {
+          const ref = doc(db, 'club_schedules', `sched_${delSchedMatch[1]}`);
+          const snap = await getDoc(ref);
+          if (!snap.exists()) return makeResponse({ error: '일정을 찾을 수 없습니다.' }, 404);
+          const old = snap.data();
+          if ((scheduleTimes(old).endsAtMs ?? 0) <= Date.now()) return makeResponse({ error: '끝난 일정은 수정할 수 없습니다.' }, 400);
+          const title = String(body?.title ?? old.title ?? '').trim();
+          if (!title) return makeResponse({ error: '일정 제목을 입력해 주세요.' }, 400);
+          const event_date = String(body?.event_date ?? body?.eventDate ?? old.event_date ?? '').trim();
+          // 날짜 문구만으로 다시 계산한다(예전 시각 필드가 새 날짜를 덮지 않게).
+          const times = scheduleTimes({ event_date });
+          if (times.startsAtMs === null || times.endsAtMs === null || times.endsAtMs <= times.startsAtMs) return makeResponse({ error: '일정의 시작·종료 시각을 확인해 주세요.' }, 400);
+          const location = String(body?.location ?? old.location ?? '').trim() || '미정';
+          const fee_info = String(body?.fee_info ?? body?.feeInfo ?? old.fee_info ?? '').trim() || '무료';
+          const hasMax = body && ('max_attendees' in body || 'maxAttendees' in body);
+          const rawMax = hasMax ? (body.max_attendees ?? body.maxAttendees) : old.max_attendees;
+          const max_attendees = rawMax === undefined || rawMax === null || rawMax === '' ? null : Number(rawMax);
+          if (max_attendees !== null && (!Number.isInteger(max_attendees) || max_attendees < 1 || max_attendees > 1000)) return makeResponse({ error: '모집 인원은 1명 이상 숫자로 입력해 주세요.' }, 400);
+          const attendees = await participantsOf(db, 'club_schedules', `sched_${delSchedMatch[1]}`, old);
+          if (max_attendees !== null && max_attendees < attendees.length) return makeResponse({ error: `이미 ${attendees.length}명이 신청해 그보다 적게 줄일 수 없습니다.` }, 400);
+          const changes = [
+            title !== old.title && '모임명', event_date !== old.event_date && '일시', location !== (old.location || '미정') && '장소',
+            fee_info !== (old.fee_info || '무료') && '회비', (max_attendees ?? null) !== (old.max_attendees ?? null) && '모집 인원',
+          ].filter(Boolean) as string[];
+          if (!changes.length) return makeResponse({ message: '바뀐 내용이 없습니다.', schedule: { ...old, attendees } });
+          const update = { title, event_date, ...times, location, fee_info, max_attendees, updated_at: new Date().toISOString() };
+          await updateDoc(ref, update);
+          const updated = { ...old, ...update, attendees };
+          if (wantsKakao(body)) await queueScheduleNotice(db, 'updated', updated, actor, changes);
+          return makeResponse({ message: '일정이 수정되었습니다.', schedule: updated, changes });
+        }
+
+        // DELETE /api/clubs/:id/schedules/:schedId
         if (delSchedMatch && method === 'DELETE') {
           const sId = delSchedMatch[1];
+          const snap = await getDoc(doc(db, 'club_schedules', `sched_${sId}`));
+          // 아직 끝나지 않은 모임을 지우면 신청자에게 취소를 알린다.
+          if (snap.exists() && (scheduleTimes(snap.data()).endsAtMs ?? 0) > Date.now()) {
+            const attendees = await participantsOf(db, 'club_schedules', `sched_${sId}`, snap.data());
+            const ids = attendees.map((a: any) => Number(a.user_id ?? a.userId)).filter(Number.isFinite);
+            if (ids.length) await queueScheduleNotice(db, 'cancelled', snap.data(), actor, [], ids);
+          }
           await db.recursiveDelete(db.collection('club_schedules').doc(`sched_${sId}`));
           return makeResponse({ message: '일정이 삭제되었습니다.' });
         }
