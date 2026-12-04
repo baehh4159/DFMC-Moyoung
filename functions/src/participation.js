@@ -175,6 +175,8 @@ export async function saveWaiting(db, docId, clubId, username, waiting) {
 // 빈자리만큼 대기자를 참석으로 옮긴다. 정원이 없어졌으면 모두 옮긴다. 옮긴 사람에게는 카카오톡으로 알린다.
 export async function promoteWaitlist(db, docId) {
   const ref = db.collection('club_schedules').doc(docId);
+  // 대부분의 취소는 대기자가 없으므로 먼저 한 건만 확인하고, 있을 때만 트랜잭션으로 인원을 센다.
+  if ((await ref.collection(WAITLIST).limit(1).get()).empty) return [];
   const moved = await db.runTransaction(async tx => {
     const snap = await tx.get(ref);
     if (!snap.exists) return null;

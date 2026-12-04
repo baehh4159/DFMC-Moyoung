@@ -1158,7 +1158,10 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
           await Promise.all(deletePromises);
 
           await setDoc(doc(db, 'notices', 'current'), newNotice);
-          return makeResponse({ message: '교회 전체 공지가 성공적으로 저장 및 반영되었습니다.', notice: newNotice });
+          // 관리자가 고른 경우에만 카카오톡 채널로도 알린다(유료 발송이라 기본은 보내지 않는다).
+          const kakaoNotice = (body?.notify_kakao ?? body?.notifyKakao) === true && newNotice.is_active === 1 && Boolean(newNotice.title);
+          if (kakaoNotice) await db.collection(OUTBOX).add(outboxEntry({ type: 'notice', title: newNotice.title, content: newNotice.content, actor_id: user.id ?? null }));
+          return makeResponse({ message: kakaoNotice ? '공지를 저장했고 카카오톡으로 알립니다.' : '교회 전체 공지가 성공적으로 저장 및 반영되었습니다.', notice: newNotice });
         }
         if (method === 'DELETE') {
           const notSnap = await getDocs(collection(db, 'notices'));

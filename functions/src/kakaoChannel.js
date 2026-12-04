@@ -446,7 +446,7 @@ export async function deliverOutbox(db, id, { send, config = {} }) {
   const finish = fields => ref.update({ ...fields, finished_at: new Date().toISOString() }).then(() => fields);
   try {
     if (!send) return await finish({ status: 'skipped', reason: 'not_configured' });
-    const club = (await db.collection('clubs').doc(String(item.club_id)).get()).data();
+    const club = item.club_id != null ? (await db.collection('clubs').doc(String(item.club_id)).get()).data() : null;
     let links = [], data;
     if (item.type === 'schedule') {
       // 취소·리마인더·대기 승격은 해당 신청자에게만, 등록·변경은 모임 알림을 켠 모두에게.
@@ -465,6 +465,10 @@ export async function deliverOutbox(db, id, { send, config = {} }) {
       const until = Date.now() + REPLY_MS;
       await Promise.all(links.map(d => d.ref.update({ reply_to: { club_id: Number(item.club_id), member_id: Number(item.member_id),
         side: toMember ? 'member' : 'manager', until } })));
+    } else if (item.type === 'notice') {
+      // 교회 공지: 관리자가 보내기로 고른 공지만, 모임 알림을 켠 모두에게.
+      links = (await db.collection(LINKS).where('notify_schedules', '==', true).get()).docs;
+      data = { title: cut(`[교회 공지] ${item.title ?? ''}`, 60), text: cut(String(item.content ?? '') || String(item.title ?? ''), 380), link: siteOf(config) };
     } else return await finish({ status: 'skipped', reason: 'unknown_type' });
     const keys = [...new Set(links.filter(d => Number(d.data().user_id) !== Number(item.actor_id ?? item.sender_id)).map(d => d.data().bot_user_key))];
     if (!keys.length) return await finish({ status: 'skipped', reason: 'no_recipients' });

@@ -77,6 +77,8 @@ export const HeadAdminPage: React.FC<HeadAdminPageProps> = ({ user, onBackToLobb
   const [activeNotice, setActiveNotice] = useState<Notice | null>(null);
   const [noticeTitle, setNoticeTitle] = useState('');
   const [noticeContent, setNoticeContent] = useState('');
+  // 공지를 카카오톡 채널로도 보낼지(유료 발송이라 기본 끔, 저장할 때마다 다시 고른다).
+  const [noticeKakao, setNoticeKakao] = useState(false);
   const [noticeIsActive, setNoticeIsActive] = useState<boolean>(true);
 
   // State for Clubs (with instant localStorage cache hydration)
@@ -601,6 +603,7 @@ export const HeadAdminPage: React.FC<HeadAdminPageProps> = ({ user, onBackToLobb
   // --- 4. Single Notice Handlers ---
   const handleSaveNotice = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (noticeKakao && !confirm('카카오톡 채널 알림을 켠 모든 성도에게 이 공지를 보냅니다. 보낼까요?')) return;
 
     setLoading(true);
     try {
@@ -610,7 +613,8 @@ export const HeadAdminPage: React.FC<HeadAdminPageProps> = ({ user, onBackToLobb
         body: JSON.stringify({
           title: noticeTitle.trim(),
           content: noticeContent.trim(),
-          is_active: noticeIsActive ? 1 : 0
+          is_active: noticeIsActive ? 1 : 0,
+          notify_kakao: noticeKakao
         }),
       });
       const data = await res.json();
@@ -618,6 +622,7 @@ export const HeadAdminPage: React.FC<HeadAdminPageProps> = ({ user, onBackToLobb
 
       accountCache.removeItem('dfmc_lobby_cache');
       flashMessage(data.message);
+      setNoticeKakao(false);
       if (data.notice) {
         setActiveNotice(data.notice);
         setNoticeTitle(data.notice.title || '');
@@ -2143,6 +2148,11 @@ export const HeadAdminPage: React.FC<HeadAdminPageProps> = ({ user, onBackToLobb
                   onChange={(e) => setNoticeContent(e.target.value)}
                 />
               </div>
+
+              <label className="check-row" style={{ marginTop: '12px' }}>
+                <input type="checkbox" checked={noticeKakao} disabled={!noticeIsActive} onChange={(e) => setNoticeKakao(e.target.checked)} />
+                <span>카카오톡 채널로도 알리기 (채널 알림을 켠 성도에게, 건당 발송 비용)</span>
+              </label>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '14px' }}>
                 <button type="submit" className="btn btn-primary" disabled={loading} style={{ padding: '8px 18px' }}>

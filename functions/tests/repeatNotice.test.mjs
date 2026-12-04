@@ -20,9 +20,9 @@ test('weekly repeat schedules and kakao notice command',async()=>{
   await Promise.all([
    db.doc('clubs/81').set({id:81,name:'배드민턴 모영',manager_ids:['8101']}),
    db.doc('cells/base').set({id:1,name:'둔산제일교회'}),
-   db.doc('users/mgr81').set(user(8101,'mgr81')), db.doc('users/mem81').set(user(8102,'mem81'))]);
+   db.doc('users/mgr81').set(user(8101,'mgr81')), db.doc('users/mem81').set(user(8102,'mem81')), db.doc('users/head81').set(user(8103,'head81','head_admin'))]);
   const login=async u=>(await call('/api/auth/login','POST',{username:u,name:u+' 실명'})).data.token;
-  const [mgr,mem]=await Promise.all(['mgr81','mem81'].map(login));
+  const [mgr,mem,head]=await Promise.all(['mgr81','mem81','head81'].map(login));
   const base={title:'수요 배드민턴',event_date:'2099-03-04 19:00 ~ 21:00',location:'체육관',fee_info:'5,000원'};
 
   // 반복 횟수 검사
@@ -65,5 +65,21 @@ test('weekly repeat schedules and kakao notice command',async()=>{
   const notice=textOf(await skill('bot-81b','공지'));
   assert.match(notice,/^\[교회 공지\] 성탄 예배 안내\n\n12월 25일 오전 11시\n- 교회 사무실/);
   assert.doesNotMatch(notice,/숨긴 공지/);
+
+  // 관리자 공지의 카카오 발송: 고른 경우에만, 표시 중인 공지만
+  const noticeOutbox=async()=>(await db.collection('_kakaoOutbox').where('type','==','notice').get()).docs;
+  assert.equal((await call('/api/head-admin/notices','POST',{title:'보통 공지',content:'내용'},head)).status,200);
+  assert.equal((await call('/api/head-admin/notices','POST',{title:'숨긴 공지',content:'내용',is_active:0,notify_kakao:true},head)).status,200);
+  assert.equal((await noticeOutbox()).length,0);
+  assert.equal((await call('/api/head-admin/notices','POST',{title:'송년 예배',content:'12월 31일 밤 10시',notify_kakao:true},mem)).status,403);
+  const posted=await call('/api/head-admin/notices','POST',{title:'송년 예배',content:'12월 31일 밤 10시',notify_kakao:true},head);
+  assert.match(posted.data.message,/카카오톡으로 알립니다/);
+  const queued=await noticeOutbox();
+  assert.equal(queued.length,1);
+  const noticeSent=[];
+  await deliverOutbox(db,queued[0].id,{send:async(keys,data)=>{noticeSent.push({keys,data});return {sent:keys.length,failed:0};},config:{siteUrl:'https://example.test'}});
+  assert.deepEqual(noticeSent[0].keys,['bot-81b']);
+  assert.equal(noticeSent[0].data.title,'[교회 공지] 송년 예배');
+  assert.equal(noticeSent[0].data.text,'12월 31일 밤 10시');
  } finally { await deleteApp(app); }
 });
