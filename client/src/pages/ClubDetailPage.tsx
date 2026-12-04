@@ -11,13 +11,16 @@ import {
   Clock, MapPin, DollarSign, Wallet, Plus, Check, Eye, BarChart3, Loader2, RefreshCw
 } from 'lucide-react';
 import { ClubAnalyticsModal } from '../components/ClubAnalyticsModal';
+import { ScheduleActions } from '../components/ScheduleActions';
+import { linkify } from '../utils/linkify';
+import { sameWeekdayAfter, todayKst, addDays, nextWeekday } from '../utils/scheduleTools';
 
 interface ClubDetailPageProps {
   clubId: number;
   user: User;
   initialTab?: 'talk' | 'polls' | 'posts' | 'schedules' | 'photos';
   onBackToLobby: () => void;
-  onOpenMessages?: (clubId: number) => void;
+  onOpenMessages?: (clubId: number, member?: { id: number; name: string; cell?: string }) => void;
 }
 
 export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
@@ -75,6 +78,18 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
   const [editingSchedId, setEditingSchedId] = useState<number | null>(null);
   const [schedNotify, setSchedNotify] = useState(true);
   const [attendingScheduleId, setAttendingScheduleId] = useState<number | null>(null);
+  // 총무: 일정 참석자 전원에게 1:1 메시지
+  const [attendeeMsgSched, setAttendeeMsgSched] = useState<ClubScheduleItem | null>(null);
+  const [attendeeMsgText, setAttendeeMsgText] = useState('');
+  const [attendeeMsgSending, setAttendeeMsgSending] = useState(false);
+  // 알림·공유 링크(?schedule=)로 들어오면 해당 일정 카드로 이동한다. 주소는 곧 정리되므로 처음 값을 기억한다.
+  const focusScheduleRef = useRef<string | null>((() => {
+    const fromUrl = new URLSearchParams(window.location.search).get('schedule');
+    let fromHome: string | null = null;
+    try { fromHome = sessionStorage.getItem('moyoung_focus_schedule'); sessionStorage.removeItem('moyoung_focus_schedule'); } catch {}
+    return fromUrl || fromHome;
+  })());
+  const [highlightSchedId, setHighlightSchedId] = useState<number | null>(null);
 
   // Feed Post Creation & Explorer File Upload
   const [postContent, setPostContent] = useState('');
@@ -877,6 +892,35 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
     setShowSchedModal(true);
   };
 
+  // 같은 내용으로 새 일정 창을 연다. 날짜는 다음 주 같은 요일(지난 일정이면 오늘 이후의 같은 요일).
+  const openCopySchedule = (sched: ClubScheduleItem) => {
+    openEditSchedule(sched);
+    const match = String(sched.event_date || '').match(/^(\d{4}-\d{2}-\d{2})/);
+    setEditingSchedId(null);
+    setSchedDate(match ? sameWeekdayAfter(match[1]) : '');
+  };
+
+  const sendAttendeeMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!attendeeMsgSched || !attendeeMsgText.trim() || attendeeMsgSending) return;
+    setAttendeeMsgSending(true);
+    try {
+      const res = await fetch(`/api/clubs/${clubId}/schedules/${attendeeMsgSched.id}/message`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ content: attendeeMsgText.trim() }),
+      });
+      const resData = await res.json();
+      if (!res.ok) throw new Error(resData.error);
+      flash(resData.message);
+      setAttendeeMsgSched(null);
+      setAttendeeMsgText('');
+    } catch (err: any) {
+      flashErr(err.message || '메시지를 보내지 못했습니다.');
+    } finally {
+      setAttendeeMsgSending(false);
+    }
+  };
+
   // 13. Create Schedule Handler (Popup Modal)
   const handleCreateSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -974,6 +1018,43 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
   const canModerateComments = isHost || user.role === 'media_admin';
   // 실제 총무 명단에 있는 사람만 자기 권한을 위임할 수 있다(관리자 권한과 별개).
   const isRealManager = managerIds(club).includes(String(user.id));
+
+  // 일정 입력 자동완성: 이 모영에서 최근에 쓴 장소·회비(최신순, 중복 제거).
+  const recentValues = (field: 'location' | 'fee_info') => [...schedules]
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
+    .map(s => String(s[field] || '').trim())
+    .filter((v, i, list) => v && v !== '미정' && list.indexOf(v) === i)
+    .slice(0, 8);
+
+  // ?schedule= 로 들어온 일정 카드로 한 번 스크롤하고 잠깐 강조한다.
+  useEffect(() => {
+    const target = focusScheduleRef.current;
+    if (!target || !data) return;
+    const el = document.getElementById(`sched-${target}`);
+    if (!el) return;
+    focusScheduleRef.current = null;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightSchedId(Number(target));
+    const timer = window.setTimeout(() => setHighlightSchedId(null), 2400);
+    return () => window.clearTimeout(timer);
+  }, [data]);
+
+  // 참석자 이름을 누르면 총무가 그 성도와 1:1 대화를 연다(본인·다른 총무 제외).
+  const attendeeChip = (a: any, idx: number) => {
+    const id = Number(a.user_id ?? a.userId);
+    const name = a.user_name || a.userName;
+    const cell = a.user_cell || a.cellName;
+    const label = <>{name} {cell ? `(${cell})` : ''}</>;
+    const canMessage = onOpenMessages && isRealManager && Number.isFinite(id) && id !== Number(user.id) && !managerIds(club).includes(String(id));
+    return canMessage ? (
+      <button key={id || idx} type="button" className="chip chip-btn" style={{ fontSize: '11.5px', padding: '2px 8px' }}
+        onClick={() => onOpenMessages!(clubId, { id, name, cell })} title={`${name}님에게 메시지`}>
+        {label}
+      </button>
+    ) : (
+      <span key={id || idx} className="chip" style={{ fontSize: '11.5px', padding: '2px 8px' }}>{label}</span>
+    );
+  };
 
   const isPollClosed = (p: ClubPollItem) => Boolean(p.is_closed || p.is_expired || (p.end_date && (parseMoyoungDate(p.end_date, true) ?? 0) <= now));
 
@@ -1459,7 +1540,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                                   공지
                                 </span>
                               )}
-                              {item.content.replace(/^[공지]\s*/, '')}
+                              {linkify(item.content.replace(/^[공지]\s*/, ''))}
                             </div>
                           )}
 
@@ -1577,7 +1658,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                                         </span>
                                       </div>
                                       <div style={{ fontSize: '13px', color: '#334155', marginTop: '3px' }}>
-                                        {parentComm.content}
+                                        {linkify(parentComm.content)}
                                       </div>
                                     </div>
 
@@ -1627,7 +1708,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                                           </span>
                                         </div>
                                         <div style={{ fontSize: '12.5px', color: '#334155', marginTop: '2px' }}>
-                                          {r.content}
+                                          {linkify(r.content)}
                                         </div>
                                       </div>
                                       {(r.user_id === user.id || canModerateComments) && (
@@ -1755,7 +1836,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                           </span>
                         </div>
                         <div style={{ fontSize: '13px', color: '#334155', marginTop: '3px' }}>
-                          {parentComm.content}
+                          {linkify(parentComm.content)}
                         </div>
                       </div>
 
@@ -1804,7 +1885,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                             </span>
                           </div>
                           <div style={{ fontSize: '12.5px', color: '#334155', marginTop: '2px' }}>
-                            {r.content}
+                            {linkify(r.content)}
                           </div>
                         </div>
                         {(r.user_id === user.id || canModerateComments) && (
@@ -1960,7 +2041,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
             </h3>
             {poll.description && (
               <p style={{ fontSize: '13px', color: '#64748b', margin: '0 0 10px', lineHeight: 1.45 }}>
-                {poll.description}
+                {linkify(poll.description)}
               </p>
             )}
 
@@ -2074,6 +2155,8 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
     return (
       <article
         key={`sched-${sched.id}`}
+        id={`sched-${sched.id}`}
+        className={highlightSchedId === sched.id ? 'flash-highlight' : undefined}
         style={{
           display: 'flex',
           flexDirection: 'column',
@@ -2234,6 +2317,11 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                 </div>
               </div>
 
+              {isHost && (
+                <ScheduleActions sched={sched} clubId={clubId} clubName={club.name} attendees={attendees} isHost past
+                  onToast={flash} onCopyToNext={() => openCopySchedule(sched)} />
+              )}
+
               {/* Schedule Comments Section */}
               {renderScheduleCommentsSection(sched)}
             </div>
@@ -2326,7 +2414,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                           </span>
                         </div>
                         <div style={{ fontSize: '13px', color: '#334155', marginTop: '3px' }}>
-                          {parentComm.content}
+                          {linkify(parentComm.content)}
                         </div>
                       </div>
 
@@ -2375,7 +2463,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                             </span>
                           </div>
                           <div style={{ fontSize: '12.5px', color: '#334155', marginTop: '2px' }}>
-                            {r.content}
+                            {linkify(r.content)}
                           </div>
                         </div>
                         {(r.user_id === user.id || canModerateComments) && (
@@ -2728,7 +2816,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                         </h3>
                         {poll.description && (
                           <p style={{ fontSize: '12.5px', color: '#475569', margin: '4px 0 0' }}>
-                            {poll.description}
+                            {linkify(poll.description)}
                           </p>
                         )}
                       </div>
@@ -2862,6 +2950,8 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                 return (
                   <div
                     key={`active-sched-${sched.id}`}
+                    id={`sched-${sched.id}`}
+                    className={highlightSchedId === sched.id ? 'flash-highlight' : undefined}
                     style={{
                       background: '#ffffff',
                       border: '1px solid var(--color-border)',
@@ -2974,15 +3064,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                       </div>
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
                         {attendees.length > 0 ? (
-                          attendees.map((a: any, idx: number) => (
-                            <span
-                              key={a.userId || idx}
-                              className="chip"
-                              style={{ fontSize: '11.5px', padding: '2px 8px' }}
-                            >
-                              {a.user_name || a.userName} {(a.user_cell || a.cellName) ? `(${a.user_cell || a.cellName})` : ''}
-                            </span>
-                          ))
+                          attendees.map(attendeeChip)
                         ) : (
                           <span style={{ fontSize: '11.5px', color: '#94a3b8' }}>
                             아직 참석자가 없습니다. 첫 번째로 참석을 신청해보세요!
@@ -2990,6 +3072,17 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                         )}
                       </div>
                     </div>
+
+                    <ScheduleActions
+                      sched={sched}
+                      clubId={clubId}
+                      clubName={club.name}
+                      attendees={attendees}
+                      isHost={isHost}
+                      onToast={flash}
+                      onMessageAttendees={isRealManager ? () => { setAttendeeMsgSched(sched); setAttendeeMsgText(''); } : undefined}
+                      onCopyToNext={() => openCopySchedule(sched)}
+                    />
 
                     {/* Schedule Comments Section */}
                     {renderScheduleCommentsSection(sched)}
@@ -3250,6 +3343,14 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                   onChange={(e) => setSchedDate(e.target.value)}
                   required
                 />
+                <div className="quick-chips">
+                  {[['오늘', todayKst()], ['내일', addDays(todayKst(), 1)], ['이번 토요일', nextWeekday(6)], ['이번 주일', nextWeekday(0)],
+                    ['다음 토요일', addDays(nextWeekday(6), 7)]].map(([label, value]) => (
+                    <button key={label} type="button" className={`chip chip-btn ${schedDate === value ? 'primary' : ''}`} onClick={() => setSchedDate(value)}>
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div>
@@ -3281,8 +3382,12 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                   value={schedLocation}
                   onChange={(e) => setSchedLocation(e.target.value)}
                   placeholder="예: 둔산 풋살파크 2구장"
+                  list="sched-location-options"
                   required
                 />
+                <datalist id="sched-location-options">
+                  {recentValues('location').map(v => <option key={v} value={v} />)}
+                </datalist>
               </div>
 
               <div>
@@ -3293,7 +3398,11 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                   value={schedFee}
                   onChange={(e) => setSchedFee(e.target.value)}
                   placeholder="예: 10,000원 (구장 대여비)"
+                  list="sched-fee-options"
                 />
+                <datalist id="sched-fee-options">
+                  {recentValues('fee_info').map(v => <option key={v} value={v} />)}
+                </datalist>
               </div>
 
               <div>
@@ -3320,6 +3429,44 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                 </button>
                 <button type="submit" className="btn btn-primary">
                   {editingSchedId ? '수정 저장' : '일정 등록'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* 총무: 참석자에게 메시지 */}
+      {attendeeMsgSched && (
+        <div className="modal-overlay" onClick={() => !attendeeMsgSending && setAttendeeMsgSched(null)}>
+          <div className="modal-content animate-fade-in" style={{ maxWidth: '420px', padding: '22px' }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+              <h3 style={{ fontSize: '18px', fontWeight: '800', margin: 0, letterSpacing: '-0.02em' }}>참석자에게 메시지</h3>
+              <button type="button" className="icon-btn" onClick={() => setAttendeeMsgSched(null)} aria-label="닫기"><X size={20} /></button>
+            </div>
+            <p style={{ fontSize: '13px', color: 'var(--color-text-muted)', margin: '0 0 14px' }}>
+              {attendeeMsgSched.title} 참석자에게 각각 1:1 메시지로 보냅니다. 카카오톡을 연결한 성도는 카카오톡으로도 받습니다.
+            </p>
+            <form onSubmit={sendAttendeeMessage} style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div className="quick-chips" style={{ marginTop: 0 }}>
+                {['장소가 바뀌었습니다. ', '시간이 바뀌었습니다. ', '준비물: ', '회비는 현장에서 받습니다.', '오늘 모임 잊지 마세요.'].map(t => (
+                  <button key={t} type="button" className="chip chip-btn" onClick={() => setAttendeeMsgText(prev => prev + t)}>{t.trim()}</button>
+                ))}
+              </div>
+              <textarea
+                className="form-input"
+                rows={4}
+                maxLength={900}
+                value={attendeeMsgText}
+                onChange={(e) => setAttendeeMsgText(e.target.value)}
+                placeholder="참석자에게 전할 내용을 입력하세요."
+                autoFocus
+                style={{ resize: 'vertical', minHeight: '96px' }}
+              />
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: '8px' }}>
+                <button type="button" className="btn btn-secondary" onClick={() => setAttendeeMsgSched(null)}>취소</button>
+                <button type="submit" className="btn btn-primary" disabled={!attendeeMsgText.trim() || attendeeMsgSending}>
+                  {attendeeMsgSending ? '보내는 중...' : '보내기'}
                 </button>
               </div>
             </form>

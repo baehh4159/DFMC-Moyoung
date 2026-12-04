@@ -1,5 +1,6 @@
 import { FieldValue } from 'firebase-admin/firestore';
 import { OUTBOX, outboxEntry } from './kakaoOutbox.js';
+import { participantsOf } from './participation.js';
 
 // 총무↔구성원 1:1 대화. 대화방은 모영×구성원마다 하나이며, 그 모영 총무진이 함께 보고 답한다.
 // club_threads/{모영ID}_{구성원ID}, 메시지는 club_threads/{id}/messages/{메시지ID}
@@ -45,6 +46,8 @@ const summarize = (data, side, club) => ({
   member_id: Number(data.member_id), member_name: data.member_name ?? '', member_cell: data.member_cell ?? '',
   last_message: data.last_message ?? '', last_at: data.last_at ?? data.created_at ?? '', last_sender_side: data.last_sender_side ?? '',
   side, unread: Number(side === 'member' ? data.member_unread : data.manager_unread) || 0,
+  // 상대가 아직 읽지 않은 내 메시지 수. 0이면 내 마지막 메시지를 읽은 것이다.
+  other_unread: Number(side === 'member' ? data.manager_unread : data.member_unread) || 0,
 });
 
 // 내 대화 목록. 구성원으로서의 대화 + 내가 총무인 모영의 대화.
@@ -106,17 +109,14 @@ export async function readThread(db, user, clubId, memberId, { markRead = true }
   };
 }
 
-// 메시지를 보내고 대화 요약·안 읽은 수를 함께 갱신한다. 카카오톡 알림은 발송 대기열에 남긴다.
-export async function sendMessage(db, user, clubId, body = {}, via = 'web') {
-  const content = cleanContent(body.content ?? body.message);
-  const { side, member } = await resolveThread(db, user, clubId, body.member_id ?? body.memberId, true);
+// 대화 요약·메시지·카카오톡 알림 대기열을 한 batch에 담는다.
+function addMessage(db, batch, user, clubId, side, member, content, via) {
   const ref = db.collection('club_threads').doc(threadIdOf(clubId, member.id));
   const now = new Date().toISOString();
   const message = {
     id: Date.now() * 1000 + Math.floor(Math.random() * 1000), club_id: Number(clubId), member_id: Number(member.id),
     sender_id: Number(user.id), sender_name: user.name ?? '', sender_side: side, content, via, created_at: now,
   };
-  const batch = db.batch();
   batch.set(ref, {
     club_id: Number(clubId), member_id: Number(member.id), member_name: member.name ?? '', member_cell: member.cell_name ?? '',
     last_message: preview(content), last_at: now, last_sender_side: side, updated_at: now,
@@ -127,8 +127,44 @@ export async function sendMessage(db, user, clubId, body = {}, via = 'web') {
   batch.set(db.collection(OUTBOX).doc(), outboxEntry({ type: 'message', club_id: Number(clubId), member_id: Number(member.id),
     message_id: message.id, sender_id: Number(user.id), sender_name: user.name ?? '', sender_cell: user.cell_name ?? '',
     sender_side: side, content: content.slice(0, 300) }));
+  return message;
+}
+
+// 메시지를 보내고 대화 요약·안 읽은 수를 함께 갱신한다. 카카오톡 알림은 발송 대기열에 남긴다.
+export async function sendMessage(db, user, clubId, body = {}, via = 'web') {
+  const content = cleanContent(body.content ?? body.message);
+  const { side, member } = await resolveThread(db, user, clubId, body.member_id ?? body.memberId, true);
+  const batch = db.batch();
+  const message = addMessage(db, batch, user, clubId, side, member, content, via);
   await batch.commit();
   return { message: '메시지를 보냈습니다.', item: message };
+}
+
+// 총무가 한 일정의 참석자들에게 같은 내용을 1:1 메시지로 보낸다(장소 변경, 준비물 안내 등).
+// 게스트·비활성 회원·같은 모영 총무는 빼고, 받는 사람마다 각자의 대화방에 남긴다.
+export async function messageAttendees(db, user, clubId, scheduleId, body = {}) {
+  const text = cleanContent(body.content ?? body.message);
+  const club = await clubOf(db, clubId);
+  if (!managesClub(club, user)) fail(403, '모영 총무만 참석자에게 메시지를 보낼 수 있습니다.');
+  const docId = `sched_${Number(scheduleId)}`;
+  const snap = await db.collection('club_schedules').doc(docId).get();
+  if (!snap.exists || Number(snap.data().club_id ?? snap.data().clubId) !== Number(clubId)) fail(404, '일정을 찾을 수 없습니다.');
+  const schedule = snap.data();
+  const attendees = await participantsOf(db, 'club_schedules', docId, schedule);
+  const ids = [...new Set(attendees.map(a => Number(a.user_id ?? a.userId)).filter(Number.isFinite))];
+  const managers = managerIdsOf(club);
+  const users = (await Promise.all(Array.from({ length: Math.ceil(ids.length / 30) }, (_, i) =>
+    db.collection('users').where('id', 'in', ids.slice(i * 30, i * 30 + 30)).get()))).flatMap(s => s.docs.map(d => d.data()));
+  const targets = users.filter(u => !isGuest(u) && !u.disabled && !managers.includes(String(u.id)) && Number(u.id) !== Number(user.id));
+  if (!targets.length) fail(400, '메시지를 받을 참석자가 없습니다.');
+  const content = cleanContent(`[${schedule.title ?? '모임'}] ${text}`.slice(0, MAX_MESSAGE));
+  // batch 하나에 최대 500건. 한 사람당 3건(대화방·메시지·알림)이라 150명씩 나눈다.
+  for (let i = 0; i < targets.length; i += 150) {
+    const batch = db.batch();
+    targets.slice(i, i + 150).forEach(member => addMessage(db, batch, user, clubId, 'manager', member, content, 'web'));
+    await batch.commit();
+  }
+  return { message: `참석자 ${targets.length}명에게 보냈습니다.`, sent: targets.length, skipped: ids.length - targets.length };
 }
 
 // 총무가 새 메시지를 보낼 수 있는 구성원 목록(게스트·비활성·같은 모영 총무 제외).

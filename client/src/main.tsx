@@ -1,6 +1,9 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
+import { applyFontScale } from './utils/fontScale'
+
+applyFontScale()
 
 // Keep the legacy interceptor and its automatic seeding out of the isolated Auth preview.
 async function bootstrap() {

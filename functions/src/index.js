@@ -86,4 +86,4 @@ export { manageDomain } from './adminDomain.js';
 
 export { api } from './api.js';
 export { cleanApiSessions } from './sessionCleanup.js';
-export { deliverKakaoOutbox } from './kakaoTriggers.js';
+export { deliverKakaoOutbox, remindKakaoSchedules } from './kakaoTriggers.js';

@@ -2,11 +2,14 @@ import { randomInt, createHash, timingSafeEqual } from 'node:crypto';
 import { OUTBOX } from './kakaoOutbox.js';
 import { listThreads, readThread, sendMessage, managesClub } from './messages.js';
 import { limitRequests } from './legacyAuth.js';
+import { upcomingSchedules, attendingIds, mySchedules } from './mySchedules.js';
+import { saveParticipation, participantsOf } from './participation.js';
+import { dayLabel } from './kakaoReminders.js';
 
 // 카카오톡 채널 연동.
 // - 계정 연결: 웹에서 받은 6자리 번호를 채널 대화창에 "연결 123456"으로 보내면 봇 사용자 키와 회원을 잇는다.
-// - 채널 대화(오픈빌더 스킬): 메시지 확인·답장, 총무 문의, 다가오는 일정.
-// - 알림(오픈빌더 이벤트 API): 모임 등록·변경·취소, 1:1 메시지. 채널 친구에게만 간다.
+// - 채널 대화(오픈빌더 스킬): 메시지 확인·답장, 총무 문의, 다가오는 일정, 참석 신청·취소, 내 일정.
+// - 알림(오픈빌더 이벤트 API): 모임 등록·변경·취소·전날 리마인더, 1:1 메시지. 채널 친구에게만 간다.
 // 설정은 Secret MOYOUNG_KAKAO_CONFIG(JSON): botId, restApiKey, skillKey, eventName, channelUrl, channelName, siteUrl.
 const LINKS = 'kakao_links', CODES = '_kakaoLinkCodes';
 const CODE_MS = 10 * 60000, REPLY_MS = 30 * 60000;
@@ -79,12 +82,14 @@ const quick = labels => labels.slice(0, 10).map(item => typeof item === 'string'
   : { label: cut(item.label, 14), action: 'message', messageText: item.text });
 export const skillText = (text, replies = []) => ({ version: '2.0', template: {
   outputs: [{ simpleText: { text: cut(text, 1000) } }], ...(replies.length ? { quickReplies: quick(replies) } : {}) } });
-const MENU = ['메시지', '문의', '일정', '도움말'];
+const MENU = ['메시지', '문의', '일정', '내 일정', '도움말'];
 const HELP = [
   '모영 카카오톡 채널입니다.',
   '· 메시지: 받은 1:1 메시지 보기',
   '· 문의: 모영 총무에게 문의하기',
   '· 일정: 다가오는 모임 보기',
+  '· 참석 1 / 참석 취소 1: 목록 번호로 신청·취소',
+  '· 내 일정: 신청한 모임 보기',
   '· 알림 끄기 / 알림 켜기',
   '· 연결 해제',
 ].join('\n');
@@ -144,24 +149,50 @@ async function openThread(db, linkRef, user, target) {
   return skillText([title, ...(recent.length ? recent : ['아직 메시지가 없습니다.']), '', '이 대화방에 바로 입력하면 보내집니다(30분).'].join('\n'), ['대화 닫기', '메시지']);
 }
 
-async function upcoming(db, config) {
-  const now = Date.now();
-  const [schedules, clubs] = await Promise.all([
-    db.collection('club_schedules').where('endsAtMs', '>', now).get(),
-    db.collection('clubs').get(),
-  ]);
-  const clubMap = new Map(clubs.docs.map(d => [String(d.data().id ?? d.id), d.data()]));
-  // 홈과 같이 모영마다 가장 임박한 1개만 보여 준다.
+const scheduleLine = (s, i, extra = '') => `${i + 1}. [${s.club_name}] ${s.title}${extra}\n   ${s.event_date}${s.location ? ` · ${s.location}` : ''}`;
+
+// 다가오는 모임. 홈과 같이 모영마다 가장 임박한 1개만 보여 주고, 번호로 참석 신청할 수 있게 목록을 기억한다.
+async function upcoming(db, linkRef, user) {
+  const all = await upcomingSchedules(db);
   const byClub = new Map();
-  for (const d of schedules.docs) {
-    const s = d.data(), key = String(s.club_id);
-    if (!clubMap.has(key)) continue;
-    if (!byClub.has(key) || Number(s.startsAtMs) < Number(byClub.get(key).startsAtMs)) byClub.set(key, s);
-  }
-  const list = [...byClub.values()].sort((a, b) => Number(a.startsAtMs) - Number(b.startsAtMs)).slice(0, 5);
+  for (const entry of all) if (!byClub.has(entry.item.club_id)) byClub.set(entry.item.club_id, entry);
+  const list = [...byClub.values()].slice(0, 5);
   if (!list.length) return skillText('지금 모집 중인 모임이 없습니다.', MENU);
-  const lines = list.map(s => `· [${clubMap.get(String(s.club_id))?.name ?? ''}] ${s.title}\n  ${s.event_date}${s.location ? ` · ${s.location}` : ''}`);
-  return skillText(['다가오는 모임', ...lines, '', `참석 신청: ${siteOf(config)}`].join('\n'), MENU);
+  const [mine, counts] = await Promise.all([
+    attendingIds(db, user, list.map(entry => entry.doc)),
+    Promise.all(list.map(entry => participantsOf(db, 'club_schedules', entry.doc.id, entry.doc.data()).then(a => a.length))),
+  ]);
+  await linkRef.update({ last_schedules: list.map(entry => ({ club_id: entry.item.club_id, schedule_id: entry.item.id })) });
+  const lines = list.map((entry, i) => {
+    const s = entry.item, count = `${counts[i]}${s.max_attendees ? `/${s.max_attendees}` : ''}명`;
+    return scheduleLine(s, i, ` (${count}${mine.has(entry.doc.id) ? ' · 신청함' : ''})`);
+  });
+  const replies = list.map((entry, i) => mine.has(entry.doc.id) ? `참석 취소 ${i + 1}` : `참석 ${i + 1}`);
+  return skillText(['다가오는 모임', ...lines, '', '"참석 1"처럼 번호를 보내면 신청됩니다.'].join('\n'), [...replies, '내 일정']);
+}
+
+async function myList(db, linkRef, user) {
+  const list = (await mySchedules(db, user)).slice(0, 9);
+  if (!list.length) return skillText('신청한 모임이 없습니다. "일정"에서 다가오는 모임을 확인해 보세요.', ['일정']);
+  await linkRef.update({ last_schedules: list.map(s => ({ club_id: s.club_id, schedule_id: s.id })) });
+  return skillText(['신청한 모임', ...list.map((s, i) => scheduleLine(s, i)), '', '취소하려면 "참석 취소 1"처럼 보내 주세요.'].join('\n'),
+    [...list.slice(0, 5).map((_, i) => `참석 취소 ${i + 1}`), '일정']);
+}
+
+async function attend(db, link, user, index, value) {
+  const target = (link.last_schedules || [])[index - 1];
+  if (!target) return skillText('모임 번호를 찾을 수 없습니다. "일정"을 다시 눌러 주세요.', ['일정', '내 일정']);
+  try {
+    const result = await saveParticipation(db, 'club_schedules', `sched_${target.schedule_id}`, target.club_id, user.username, value);
+    const snap = await db.collection('club_schedules').doc(`sched_${target.schedule_id}`).get();
+    const s = snap.data() ?? {};
+    const count = `${result.attendees?.length ?? 0}${s.max_attendees ? `/${s.max_attendees}` : ''}명`;
+    return skillText(`${value ? '참석 신청했습니다' : '참석을 취소했습니다'}.\n${s.title ?? ''}\n${s.event_date ?? ''}\n현재 ${count}`, ['내 일정', '일정']);
+  } catch (error) {
+    // 참석 저장의 오류 문구(마감, 정원 초과 등)는 그대로 보여 준다.
+    if (/[가-힣]/.test(String(error?.message))) return skillText(error.message, ['일정', '내 일정']);
+    throw error;
+  }
 }
 
 export async function handleKakaoSkill(db, body, config, providedKey) {
@@ -236,7 +267,10 @@ async function converse(db, request, config, botUserKey, plusfriendUserKey) {
     if (managesClub(club, user)) return skillText('내가 총무인 모영입니다. "메시지"에서 받은 문의를 확인해 주세요.', ['메시지']);
     return await openThread(db, linkDoc.ref, user, { club_id: Number(club.id), member_id: Number(user.id), side: 'member' });
   }
-  if (said === '일정') return await upcoming(db, config);
+  if (['일정', '모임', '다가오는 모임'].includes(said)) return await upcoming(db, linkDoc.ref, user);
+  if (['내 일정', '내일정', '신청한 모임', '내 모임'].includes(said)) return await myList(db, linkDoc.ref, user);
+  const attendMatch = said.match(/^(참석 취소|취소|참석)\s?(\d)$/);
+  if (attendMatch) return await attend(db, link, user, Number(attendMatch[2]), attendMatch[1] === '참석');
   if (said === '알림 끄기' || said === '알림 켜기') {
     const on = said === '알림 켜기';
     await linkDoc.ref.update({ notify_schedules: on, notify_messages: on });
@@ -291,14 +325,18 @@ async function linksByUserIds(db, ids, flag) {
 
 function scheduleNotice(item, club, config) {
   const name = club?.name ?? '모영';
-  const title = { created: `[${name}] 새 모임`, updated: `[${name}] 모임 변경`, cancelled: `[${name}] 모임 취소` }[item.action] ?? `[${name}] 모임 안내`;
+  const title = { created: `[${name}] 새 모임`, updated: `[${name}] 모임 변경`, cancelled: `[${name}] 모임 취소`,
+    reminder: `[${name}] ${dayLabel(item.starts_at_ms)} 모임` }[item.action] ?? `[${name}] 모임 안내`;
   const lines = [item.title, `일시: ${item.event_date}`];
   if (item.location) lines.push(`장소: ${item.location}`);
   if (item.fee_info) lines.push(`회비: ${item.fee_info}`);
   if (item.max_attendees) lines.push(`모집: ${item.max_attendees}명`);
   if (item.action === 'updated' && item.changes?.length) lines.push(`변경: ${item.changes.join(', ')}`);
   if (item.action === 'cancelled') lines.push('신청하신 모임이 취소되었습니다.');
-  return { title, text: cut(lines.join('\n'), 380), link: `${siteOf(config)}/?club=${item.club_id}` };
+  if (item.action === 'reminder') lines.push('신청하신 모임을 잊지 마세요. 못 오시면 "내 일정"에서 취소해 주세요.');
+  // 취소된 일정은 카드가 없으므로 모영 화면으로, 나머지는 그 일정 카드로 바로 연다.
+  const focus = item.action !== 'cancelled' && item.schedule_id ? `&schedule=${item.schedule_id}` : '';
+  return { title, text: cut(lines.join('\n'), 380), link: `${siteOf(config)}/?club=${item.club_id}${focus}` };
 }
 
 export async function deliverOutbox(db, id, { send, config = {} }) {
@@ -316,7 +354,8 @@ export async function deliverOutbox(db, id, { send, config = {} }) {
     const club = (await db.collection('clubs').doc(String(item.club_id)).get()).data();
     let links = [], data;
     if (item.type === 'schedule') {
-      links = item.action === 'cancelled'
+      // 취소·리마인더는 참석 신청자에게만, 등록·변경은 모임 알림을 켠 모두에게.
+      links = item.action === 'cancelled' || item.action === 'reminder'
         ? await linksByUserIds(db, item.attendee_ids || [], 'notify_schedules')
         : (await db.collection(LINKS).where('notify_schedules', '==', true).get()).docs;
       data = scheduleNotice(item, club, config);

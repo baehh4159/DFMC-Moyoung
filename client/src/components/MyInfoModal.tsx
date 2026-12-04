@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { User } from '../types';
 import { X, Check, RefreshCw, AlertCircle } from 'lucide-react';
 import { KakaoSettings } from './KakaoSettings';
+import { FontScale, getFontScale, setFontScale } from '../utils/fontScale';
 
 interface MyInfoModalProps {
   user: User;
@@ -15,6 +16,7 @@ export const MyInfoModal: React.FC<MyInfoModalProps> = ({
   onUserUpdated,
 }) => {
   const [cellInput, setCellInput] = useState(user.cell_name);
+  const [fontScale, setScale] = useState<FontScale>(getFontScale);
   const [availableCells, setAvailableCells] = useState<{ id: number; name: string }[]>([]);
   const [leaderClubs, setLeaderClubs] = useState<string[]>(user.leader_clubs || []);
   const [loading, setLoading] = useState(false);
@@ -289,6 +291,18 @@ export const MyInfoModal: React.FC<MyInfoModalProps> = ({
 
         <div style={{ marginBottom: '20px' }}>
           <KakaoSettings />
+
+          <div style={{ marginTop: 16 }}>
+            <div className="form-label" style={{ marginBottom: 8 }}>글자 크기</div>
+            <div className="seg" role="radiogroup" aria-label="글자 크기">
+              {([['normal', '보통'], ['large', '크게'], ['xlarge', '아주 크게']] as [FontScale, string][]).map(([value, label]) => (
+                <button key={value} type="button" role="radio" aria-checked={fontScale === value} className={fontScale === value ? 'on' : ''}
+                  onClick={() => { setScale(value); setFontScale(value); }}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
 
         {/* Change Cell Form (수기 직접 작성) */}

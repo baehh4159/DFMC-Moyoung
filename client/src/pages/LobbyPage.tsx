@@ -6,7 +6,9 @@ import { User, Club, Notice, ScheduleHighlight, PopupItem, CellItem, WelcomeSett
 import { PopupModal } from '../components/PopupModal';
 import { CellUpdateModal } from '../components/CellUpdateModal';
 import { SignupConsent, FULL_CONSENTS } from '../components/SignupConsent';
-import { Megaphone, Users, Calendar, Clock, MapPin, ChevronRight, ChevronDown, ChevronUp, Sparkles, Check, X, User as UserIcon, RefreshCw, Wallet } from 'lucide-react';
+import { Megaphone, Users, Calendar, Clock, MapPin, ChevronRight, ChevronDown, ChevronUp, Sparkles, Check, X, User as UserIcon, RefreshCw, Wallet, Star, Search } from 'lucide-react';
+import { mapUrl } from '../utils/scheduleTools';
+import { MySchedule } from '../types';
 
 interface LobbyPageProps {
   user: User | null;
@@ -49,6 +51,15 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
   const [loading, setLoading] = useState<boolean>(() => !initialCache);
   const [loadingAttendId, setLoadingAttendId] = useState<number | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  // 내가 신청한 앞으로의 모임(모영 구분 없이 전부). 저장본으로 먼저 보여 주고 새로 받는다.
+  const [mySchedules, setMySchedules] = useState<MySchedule[]>(() => {
+    try { return JSON.parse(accountCache.getItem('dfmc_my_schedules_cache') || '[]'); } catch { return []; }
+  });
+  // 즐겨찾는 모영은 목록 맨 위에. 이 기기·계정에만 저장한다.
+  const [favorites, setFavorites] = useState<number[]>(() => {
+    try { return JSON.parse(accountCache.getItem('dfmc_favorite_clubs_cache') || '[]'); } catch { return []; }
+  });
+  const [clubQuery, setClubQuery] = useState('');
 
   // Auth / Login Modal on direct attend click (Member login with guest login option)
   const [showAuthModal, setShowAuthModal] = useState(false);
@@ -73,6 +84,26 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
   const flashToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 2500);
+  };
+
+  const loadMySchedules = () => {
+    if (!user) return;
+    fetch('/api/me/schedules')
+      .then(res => res.ok ? res.json() : null)
+      .then(data => {
+        if (!data || !Array.isArray(data.schedules)) return;
+        setMySchedules(data.schedules);
+        accountCache.setItem('dfmc_my_schedules_cache', JSON.stringify(data.schedules));
+      })
+      .catch(() => {});
+  };
+
+  const toggleFavorite = (clubId: number) => {
+    setFavorites(prev => {
+      const next = prev.includes(clubId) ? prev.filter(id => id !== clubId) : [...prev, clubId];
+      accountCache.setItem('dfmc_favorite_clubs_cache', JSON.stringify(next));
+      return next;
+    });
   };
 
   useEffect(() => {
@@ -109,6 +140,7 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
       flashToast(data.message || (willAttend ? '참석 신청했습니다.' : '참석이 취소되었습니다.'));
+      loadMySchedules();
     } catch (err: any) {
       // Rollback on error
       setSchedules(prev => prev.map(s => {
@@ -242,7 +274,7 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
     }
   };
 
-  const handleClubScheduleClick = (clubId: number) => {
+  const handleClubScheduleClick = (clubId: number, scheduleId?: number) => {
     if (!user) {
       alert('로그인이 필요합니다.');
       onRequireLogin?.();
@@ -252,6 +284,8 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
       alert('게스트 모드입니다.');
       return;
     }
+    // 모영 화면이 그 일정 카드로 바로 이동하도록 남긴다.
+    if (scheduleId) { try { sessionStorage.setItem('moyoung_focus_schedule', String(scheduleId)); } catch {} }
     onNavigateClub(clubId, 'schedules');
   };
 
@@ -331,7 +365,8 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
       .finally(() => setLoading(false));
     };
     refresh();
-    const onVisible = () => { if (document.visibilityState === 'visible') refresh(); };
+    loadMySchedules();
+    const onVisible = () => { if (document.visibilityState === 'visible') { refresh(); loadMySchedules(); } };
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onVisible);
     const timer = window.setInterval(onVisible, 30 * 1000);
@@ -341,6 +376,14 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
       window.clearInterval(timer);
     };
   }, []);
+
+  // 즐겨찾기 먼저, 검색어가 있으면 이름·소개에서 찾는다.
+  const query = clubQuery.trim();
+  const sortedClubs = clubs
+    .filter(c => !query || `${c.name} ${c.description || ''}`.includes(query))
+    .map((c, i) => ({ c, i, fav: favorites.includes(Number(c.id)) }))
+    .sort((a, b) => Number(b.fav) - Number(a.fav) || a.i - b.i)
+    .map(x => x.c);
 
   return (
     <div ref={lobbyRootRef} className="home">
@@ -404,6 +447,32 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
         </div>
       )}
 
+      {/* 내가 신청한 모임 */}
+      {user && mySchedules.length > 0 && (
+        <section>
+          <div className="section-title">
+            <h3>내가 신청한 모임<span className="count">{mySchedules.length}</span></h3>
+          </div>
+          <div className="group">
+            {mySchedules.slice(0, 5).map(item => {
+              const when = describeEventDate(item.event_date);
+              return (
+                <button key={item.id} type="button" className="row" onClick={() => handleClubScheduleClick(item.club_id, item.id)}>
+                  <span className="mini-date">
+                    {when ? <><span className="m">{when.month}월</span><span className="d">{when.day}</span></> : <Calendar size={18} />}
+                  </span>
+                  <div className="row-main">
+                    <div className="row-title">{item.title}</div>
+                    <div className="row-sub">{item.club_name} · {when?.time || item.event_date}{item.location ? ` · ${item.location}` : ''}</div>
+                  </div>
+                  {when?.dday && <span className={`chip ${when.dday === '오늘' || when.dday === '진행 중' ? 'primary' : ''}`} style={{ padding: '2px 8px', fontSize: 11.5 }}>{when.dday}</span>}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* 5. Highlight Schedules (모영당 가장 임박한 1개씩) */}
       {schedules.length > 0 && (
         <section id="active-schedules-section">
@@ -416,7 +485,7 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
             const when = describeEventDate(sched.event_date);
             return (
               <div key={sched.id} className={`event-card ${idx === 0 ? 'soon' : ''}`}>
-                <div className="event-date" onClick={() => handleClubScheduleClick(sched.club_id)} role="button" title="모영 일정으로 이동">
+                <div className="event-date" onClick={() => handleClubScheduleClick(sched.club_id, sched.id)} role="button" title="모영 일정으로 이동">
                   {when ? (
                     <>
                       <span className="m">{when.month}월</span>
@@ -427,7 +496,7 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
                 </div>
 
                 <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
-                  <div className="event-body" onClick={() => handleClubScheduleClick(sched.club_id)} role="button" tabIndex={0} title="누르면 모영 일정으로 이동합니다">
+                  <div className="event-body" onClick={() => handleClubScheduleClick(sched.club_id, sched.id)} role="button" tabIndex={0} title="누르면 모영 일정으로 이동합니다">
                     <div className="event-club">
                       <span>{sched.club_icon ? `${sched.club_icon} ` : ''}{sched.club_name}</span>
                       {when?.dday && <span className={`chip ${idx === 0 ? 'primary' : ''}`} style={{ padding: '1px 7px', fontSize: 11 }}>{when.dday}</span>}
@@ -435,7 +504,9 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
                     <div className="event-title">{sched.title}</div>
                     <div className="event-meta">
                       <span><Clock size={13} />{when?.time || sched.event_date}</span>
-                      {sched.location && <span><MapPin size={13} />{sched.location}</span>}
+                      {sched.location && (mapUrl(sched.location)
+                        ? <a href={mapUrl(sched.location)} target="_blank" rel="noreferrer" className="meta-link" onClick={e => e.stopPropagation()} title="지도에서 보기"><MapPin size={13} />{sched.location}</a>
+                        : <span><MapPin size={13} />{sched.location}</span>)}
                       {sched.fee_info && <span><Wallet size={13} />{sched.fee_info}</span>}
                     </div>
                   </div>
@@ -482,18 +553,37 @@ export const LobbyPage: React.FC<LobbyPageProps> = ({ user, onUpdateUser, onNavi
             등록된 모영이 없습니다.
           </div>
         ) : (
-          <div className="group">
-            {clubs.map((club) => (
-              <button key={club.id} type="button" className="row" onClick={() => handleClubClick(club)}>
-                <span className="row-icon">{club.icon}</span>
-                <div className="row-main">
-                  <div className="row-title">{club.name}</div>
-                  <div className="row-sub">{club.description}</div>
-                </div>
-                <ChevronRight size={18} className="row-chevron" />
-              </button>
-            ))}
-          </div>
+          <>
+            {clubs.length > 6 && (
+              <div className="club-search">
+                <Search size={16} />
+                <input className="form-input" placeholder="모영 이름 검색" value={clubQuery} onChange={e => setClubQuery(e.target.value)} aria-label="모영 검색" />
+              </div>
+            )}
+            <div className="group">
+              {sortedClubs.length === 0 && <div style={{ padding: '24px 16px', textAlign: 'center', color: 'var(--color-text-muted)', fontSize: 13 }}>찾는 모영이 없습니다.</div>}
+              {sortedClubs.map((club) => {
+                const fav = favorites.includes(Number(club.id));
+                return (
+                  <div key={club.id} className="row row-with-action" role="button" tabIndex={0} onClick={() => handleClubClick(club)}
+                    onKeyDown={e => { if (e.key === 'Enter') handleClubClick(club); }}>
+                    <span className="row-icon">{club.icon}</span>
+                    <div className="row-main">
+                      <div className="row-title">{club.name}</div>
+                      <div className="row-sub">{club.description}</div>
+                    </div>
+                    {user && user.role !== 'guest' && (
+                      <button type="button" className={`star-btn ${fav ? 'on' : ''}`} aria-pressed={fav} aria-label={fav ? '즐겨찾기 해제' : '즐겨찾기'}
+                        onClick={e => { e.stopPropagation(); toggleFavorite(Number(club.id)); }}>
+                        <Star size={18} fill={fav ? 'currentColor' : 'none'} />
+                      </button>
+                    )}
+                    <ChevronRight size={18} className="row-chevron" />
+                  </div>
+                );
+              })}
+            </div>
+          </>
         )}
       </section>
 
@@ -669,7 +759,7 @@ function describeEventDate(text: string) {
     month: +mo,
     day: +d,
     weekday: WEEKDAYS[date.getUTCDay()],
-    time: start ? `${mo}월 ${d}일 ${start}${end ? ` ~ ${end}` : ''}` : `${mo}월 ${d}일`,
+    time: start ? `${+mo}월 ${+d}일 ${start}${end ? ` ~ ${end}` : ''}` : `${+mo}월 ${+d}일`,
     dday: diff < 0 ? '진행 중' : diff === 0 ? '오늘' : `D-${diff}`,
   };
 }

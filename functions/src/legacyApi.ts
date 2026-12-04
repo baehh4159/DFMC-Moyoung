@@ -4,7 +4,8 @@ import { samePerson, isClubManager } from '../lib/identity.js';
 import { saveParticipation, participantsOf, participantsByClub, withParticipants, createWithParticipants } from '../src/participation.js';
 import { parseMoyoungDate, scheduleTimes } from '../src/dateTime.js';
 import { findCell } from '../src/cellName.js';
-import { listThreads, unreadCount, readThread, sendMessage, messageTargets } from '../src/messages.js';
+import { listThreads, unreadCount, readThread, sendMessage, messageTargets, messageAttendees } from '../src/messages.js';
+import { mySchedules } from '../src/mySchedules.js';
 import { OUTBOX, outboxEntry } from '../src/kakaoOutbox.js';
 import {
   collection,
@@ -348,6 +349,11 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
       // ----------------------------------------------------
       if (pathname === '/api/messages' && method === 'GET') return makeResponse(await listThreads(db, actor));
       if (pathname === '/api/messages/unread' && method === 'GET') return makeResponse(await unreadCount(db, actor));
+      // 내가 참석 신청한 앞으로의 모임(홈 '내 모임').
+      if (pathname === '/api/me/schedules' && method === 'GET') {
+        if (!actor) return makeResponse({ error: '로그인이 필요합니다.' }, 401);
+        return makeResponse({ schedules: await mySchedules(db, { ...actor, username: currentUsername }) });
+      }
 
       // ----------------------------------------------------
       // CLUBS ROUTES
@@ -362,6 +368,9 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
         const threadMatch = subPath.match(/^\/messages\/(\d+)$/);
         if (threadMatch && method === 'GET') return makeResponse(await readThread(db, actor, clubId, threadMatch[1]));
         if (subPath === '/message-members' && method === 'GET') return makeResponse(await messageTargets(db, actor, clubId));
+        // 총무가 일정 참석자 전원에게 1:1 메시지를 보낸다.
+        const attendeeMsgMatch = subPath.match(/^\/schedules\/(\d+)\/message$/);
+        if (attendeeMsgMatch && method === 'POST') return makeResponse(await messageAttendees(db, actor, clubId, attendeeMsgMatch[1], body));
 
         if(subPath==='/members' && method==='GET') {
           const club=await getDoc(doc(db,'clubs',String(clubId)));

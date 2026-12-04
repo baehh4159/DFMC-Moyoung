@@ -72,8 +72,10 @@ export function App() {
   );
   const [showMyInfoModal, setShowMyInfoModal] = useState<boolean>(false);
   // 1:1 메시지 창. clubId가 있으면 그 모영 대화(구성원)나 문의함(총무)으로 연다.
-  const [messagesOpen, setMessagesOpen] = useState<{ clubId: number | null } | null>(null);
+  const [messagesOpen, setMessagesOpen] = useState<{ clubId: number | null; member?: { id: number; name: string; cell?: string } } | null>(null);
   const [unread, setUnread] = useState(0);
+  const [newMessageToast, setNewMessageToast] = useState(0);
+  const [offline, setOffline] = useState(() => typeof navigator !== 'undefined' && navigator.onLine === false);
 
   // References to access latest values in popstate callback
   const userRef = useRef(user);
@@ -196,13 +198,44 @@ export function App() {
     }
   }, []);
 
+  const messagesOpenRef = useRef(false);
+  messagesOpenRef.current = Boolean(messagesOpen);
+
+  // 탭 제목에 안 읽은 메시지 수를 붙인다.
+  useEffect(() => {
+    const base = document.title.replace(/^\(\d+\+?\)\s*/, '');
+    document.title = unread > 0 ? `(${unread > 99 ? '99+' : unread}) ${base}` : base;
+  }, [unread]);
+
+  useEffect(() => {
+    if (!newMessageToast) return;
+    const timer = window.setTimeout(() => setNewMessageToast(0), 5000);
+    return () => window.clearTimeout(timer);
+  }, [newMessageToast]);
+
+  // 인터넷 연결 상태. 다시 연결되면 화면이 알아서 새로 받는다.
+  useEffect(() => {
+    const on = () => setOffline(false), off = () => setOffline(true);
+    window.addEventListener('online', on);
+    window.addEventListener('offline', off);
+    return () => { window.removeEventListener('online', on); window.removeEventListener('offline', off); };
+  }, []);
+
   // 안 읽은 메시지 수. 앱으로 돌아올 때와 1분마다 조용히 확인한다(게스트 제외).
   const canMessage = Boolean(user && user.role !== 'guest' && !user.is_guest);
   useEffect(() => {
     if (!canMessage) { setUnread(0); return; }
     const check = () => {
       if (document.visibilityState !== 'visible') return;
-      fetch('/api/messages/unread').then(r => r.ok ? r.json() : null).then(d => { if (d) setUnread(Number(d.unread) || 0); }).catch(() => {});
+      fetch('/api/messages/unread').then(r => r.ok ? r.json() : null).then(d => {
+        if (!d) return;
+        const next = Number(d.unread) || 0;
+        // 새로 온 메시지가 있으면 잠깐 알려 준다(메시지 창을 보고 있을 때는 제외).
+        setUnread(prev => {
+          if (next > prev && !messagesOpenRef.current) setNewMessageToast(next - prev);
+          return next;
+        });
+      }).catch(() => {});
     };
     check();
     const timer = window.setInterval(check, 60000);
@@ -331,6 +364,13 @@ export function App() {
         />
       )}
 
+      {offline && <div className="offline-bar" role="status">인터넷 연결이 끊겼습니다. 연결되면 다시 불러옵니다.</div>}
+      {newMessageToast > 0 && canMessage && (
+        <button type="button" className="toast toast-action" onClick={() => { setNewMessageToast(0); setMessagesOpen({ clubId: null }); }}>
+          새 메시지 {newMessageToast}개 · 보기
+        </button>
+      )}
+
       {/* Main Page Routing */}
       <main style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
         {currentPage === 'login' ? (
@@ -345,7 +385,7 @@ export function App() {
             user={user}
             initialTab={selectedClubTab}
             onBackToLobby={handleBackToLobby}
-            onOpenMessages={(clubId: number) => setMessagesOpen({ clubId })}
+            onOpenMessages={(clubId, member) => setMessagesOpen({ clubId, member })}
           />
         ) : (
           <LobbyPage key={(user?.username || 'anonymous') + ':' + lobbyRefresh}
@@ -374,6 +414,7 @@ export function App() {
         <MessagesSheet
           user={user}
           focusClubId={messagesOpen.clubId}
+          focusMember={messagesOpen.member}
           onClose={() => setMessagesOpen(null)}
           onUnreadChange={setUnread}
         />

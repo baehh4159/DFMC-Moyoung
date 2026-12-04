@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, X, Send, ChevronRight, Search, PenSquare, Users } from 'lucide-react';
 import { User, MessageThread, MessageItem, MessageClubOption } from '../types';
+import { linkify } from '../utils/linkify';
 
 // 총무↔구성원 1:1 메시지.
 // 구성원: 모영 총무에게 문의하고 자기 대화만 본다.
@@ -8,6 +9,8 @@ import { User, MessageThread, MessageItem, MessageClubOption } from '../types';
 interface MessagesSheetProps {
   user: User;
   focusClubId?: number | null;
+  // 총무가 참석자 이름을 눌러 열면 그 성도와의 대화로 바로 간다.
+  focusMember?: { id: number; name: string; cell?: string };
   onClose: () => void;
   onUnreadChange?: (count: number) => void;
 }
@@ -40,8 +43,10 @@ const dayLabel = (iso: string) => new Date(iso).toLocaleDateString('ko-KR', { mo
 const threadTitle = (t: MessageThread) => t.side === 'member' ? `${t.club_name} 총무` : t.member_name;
 const threadSub = (t: MessageThread) => t.side === 'member' ? (t.manager_names || '총무에게 문의') : `${t.club_name}${t.member_cell ? ` · ${t.member_cell}` : ''}`;
 
-export const MessagesSheet: React.FC<MessagesSheetProps> = ({ user, focusClubId = null, onClose, onUnreadChange }) => {
-  const [view, setView] = useState<View>({ name: 'list' });
+export const MessagesSheet: React.FC<MessagesSheetProps> = ({ user, focusClubId = null, focusMember, onClose, onUnreadChange }) => {
+  const [view, setView] = useState<View>(() => focusClubId && focusMember
+    ? { name: 'thread', clubId: focusClubId, memberId: focusMember.id, title: focusMember.name, sub: focusMember.cell }
+    : { name: 'list' });
   const [threads, setThreads] = useState<MessageThread[] | null>(null);
   const [clubs, setClubs] = useState<MessageClubOption[]>([]);
   const [managed, setManaged] = useState<number[]>([]);
@@ -66,10 +71,11 @@ export const MessagesSheet: React.FC<MessagesSheetProps> = ({ user, focusClubId 
   // 모영 화면에서 열면: 구성원은 그 모영 총무와의 대화로, 총무는 그 모영 문의함으로 바로 간다.
   useEffect(() => {
     loadList().then(data => {
-      if (!data || !focusClubId) return;
+      if (!data || !focusClubId || focusMember) return;
       const club = (data.clubs || []).find((c: MessageClubOption) => c.id === focusClubId);
       if (club && !club.is_manager && club.has_managers) setView({ name: 'thread', clubId: club.id, title: `${club.name} 총무`, sub: club.manager_names });
     });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadList, focusClubId]);
 
   useEffect(() => {
@@ -126,7 +132,11 @@ const ThreadList: React.FC<{
   threads: MessageThread[] | null; clubs: MessageClubOption[]; managed: number[]; filterClub: number | null; error: string;
   onFilter: (id: number | null) => void; onClose: () => void; onOpen: (t: MessageThread) => void; onAsk: () => void; onWrite: (clubId: number) => void;
 }> = ({ threads, clubs, managed, filterClub, error, onFilter, onClose, onOpen, onAsk, onWrite }) => {
-  const visible = (threads || []).filter(t => !filterClub || t.club_id === filterClub);
+  const [q, setQ] = useState('');
+  const query = q.trim();
+  const visible = (threads || []).filter(t => !filterClub || t.club_id === filterClub)
+    .filter(t => !query || [t.member_name, t.club_name, t.member_cell, t.last_message].some(v => (v || '').includes(query)));
+  const showSearch = (threads || []).length > 5;
   const inbox = visible.filter(t => t.side === 'manager');
   const mine = visible.filter(t => t.side === 'member');
   const canAsk = clubs.some(c => c.has_managers && !c.is_manager);
@@ -163,9 +173,17 @@ const ThreadList: React.FC<{
         <button className="icon-btn" onClick={onClose} aria-label="닫기"><X size={20} /></button>
       </div>
       <div className="sheet-body" style={{ background: '#f6f7f9', paddingBottom: 16 }}>
+        {showSearch && (
+          <div className="search-box" style={{ position: 'relative' }}>
+            <Search size={16} style={{ position: 'absolute', left: 14, top: 14, color: 'var(--color-text-light)' }} />
+            <input className="form-input" style={{ paddingLeft: 38, background: '#fff' }} placeholder="이름, 모영, 내용 검색" value={q} onChange={e => setQ(e.target.value)} />
+          </div>
+        )}
         {error && <div className="auth-error" style={{ margin: 16 }}>{error}</div>}
         {threads === null ? (
           <div className="sheet-empty">불러오는 중...</div>
+        ) : query && !visible.length ? (
+          <div className="sheet-empty">찾는 대화가 없습니다.</div>
         ) : !visible.length ? (
           <div className="sheet-empty">
             아직 주고받은 메시지가 없습니다.<br />
@@ -203,6 +221,8 @@ const ThreadList: React.FC<{
 
 const ThreadView: React.FC<{ user: User; clubId: number; memberId?: number; title: string; sub?: string; onBack: () => void; onClose: () => void }> = ({ user, clubId, memberId, title, sub, onBack, onClose }) => {
   const [messages, setMessages] = useState<MessageItem[] | null>(null);
+  // 상대가 아직 읽지 않은 내 메시지 수(0이면 마지막 메시지 읽음).
+  const [otherUnread, setOtherUnread] = useState(0);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
@@ -213,6 +233,7 @@ const ThreadView: React.FC<{ user: User; clubId: number; memberId?: number; titl
     try {
       const data = await json(await fetch(path));
       setMessages(data.messages || []);
+      setOtherUnread(Number(data.thread?.other_unread) || 0);
       setError('');
     } catch (e: any) {
       setError(e.message);
@@ -244,6 +265,7 @@ const ThreadView: React.FC<{ user: User; clubId: number; memberId?: number; titl
         body: JSON.stringify(memberId ? { content, member_id: memberId } : { content }),
       }));
       setMessages(prev => (prev || []).map(m => m.id === temp.id ? data.item : m));
+      setOtherUnread(n => n + 1);
     } catch (e: any) {
       setMessages(prev => (prev || []).filter(m => m.id !== temp.id));
       setText(content);
@@ -254,6 +276,10 @@ const ThreadView: React.FC<{ user: User; clubId: number; memberId?: number; titl
   };
 
   const mySide = memberId ? 'manager' : 'member';
+  const lastMine = messages && messages.length && messages[messages.length - 1].sender_side === mySide ? messages[messages.length - 1].id : null;
+  const phrases = mySide === 'manager'
+    ? ['확인했습니다.', '감사합니다.', '곧 연락드리겠습니다.', '모임에서 뵙겠습니다.']
+    : ['감사합니다.', '확인했습니다.', '참석하겠습니다.', '이번에는 어렵습니다.'];
   let lastDay = '';
 
   return (
@@ -289,8 +315,11 @@ const ThreadView: React.FC<{ user: User; clubId: number; memberId?: number; titl
                     </span>
                   )}
                   <div className="bubble-line">
-                    <div className="bubble">{m.content}</div>
-                    <span className="bubble-time">{m.pending ? '보내는 중' : clock(m.created_at)}</span>
+                    <div className="bubble">{linkify(m.content)}</div>
+                    <span className="bubble-time">
+                      {m.id === lastMine && !m.pending && otherUnread === 0 && <span className="bubble-read">읽음</span>}
+                      {m.pending ? '보내는 중' : clock(m.created_at)}
+                    </span>
                   </div>
                 </div>
               </React.Fragment>
@@ -300,6 +329,11 @@ const ThreadView: React.FC<{ user: User; clubId: number; memberId?: number; titl
       </div>
       <div className="sheet-foot">
         {error && <div className="auth-error" style={{ margin: '0 0 8px' }}>{error}</div>}
+        {!text && (
+          <div className="quick-chips phrase-chips">
+            {phrases.map(p => <button key={p} type="button" className="chip chip-btn" onClick={() => setText(p)}>{p}</button>)}
+          </div>
+        )}
         <div className="composer">
           <textarea
             rows={1}

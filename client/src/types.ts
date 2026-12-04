@@ -272,6 +272,21 @@ export interface MessageThread {
   last_sender_side: 'member' | 'manager' | '';
   side: 'member' | 'manager';
   unread: number;
+  other_unread?: number;
+}
+
+export interface MySchedule {
+  id: number;
+  club_id: number;
+  club_name: string;
+  club_icon: string;
+  title: string;
+  event_date: string;
+  location: string;
+  fee_info: string;
+  max_attendees?: number | null;
+  startsAtMs: number;
+  endsAtMs: number;
 }
 
 export interface MessageItem {
