@@ -1302,3 +1302,6 @@ html[data-font-scale="large"] .modal-content, html[data-font-scale="xlarge"] .mo
 .feed-search { display: flex; align-items: center; gap: 8px; margin: 10px 16px; padding: 0 6px 0 12px; height: 38px; border: 1px solid var(--color-border); border-radius: 10px; background: #fff; color: var(--color-text-muted); }
 .feed-search input { flex: 1; border: none; outline: none; font: inherit; font-size: 13.5px; background: transparent; color: var(--color-text-main); min-width: 0; }
 .feed-search input::-webkit-search-cancel-button { display: none; }
+.attendee-note { color: var(--color-text-muted); font-weight: 500; }
+.note-form { display: flex; gap: 6px; align-items: center; margin-top: 8px; }
+.note-form .form-input { flex: 1; min-width: 0; height: 34px; font-size: 13px; padding: 6px 10px; }

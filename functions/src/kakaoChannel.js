@@ -82,7 +82,7 @@ const quick = labels => labels.slice(0, 10).map(item => typeof item === 'string'
   : { label: cut(item.label, 14), action: 'message', messageText: item.text });
 export const skillText = (text, replies = []) => ({ version: '2.0', template: {
   outputs: [{ simpleText: { text: cut(text, 1000) } }], ...(replies.length ? { quickReplies: quick(replies) } : {}) } });
-const MENU = ['메시지', '문의', '일정', '내 일정', '공지', '도움말'];
+const MENU = ['메시지', '문의', '일정', '내 일정', '투표', '공지', '도움말'];
 const HELP = [
   '모영 카카오톡 채널입니다.',
   '· 메시지: 받은 1:1 메시지 보기',
@@ -91,6 +91,7 @@ const HELP = [
   '· 참석 1 / 참석 취소 1: 목록 번호로 신청·취소',
   '· 대기 1 / 대기 취소 1: 정원이 찬 모임 대기',
   '· 내 일정: 신청한 모임 보기',
+  '· 투표: 진행 중인 투표, "투표 1"로 선택지 보고 투표',
   '· 공지: 최신 교회 공지',
   '· 알림 끄기 / 알림 켜기',
   '· 연결 해제',
@@ -172,6 +173,63 @@ async function upcoming(db, linkRef, user) {
   const full = (entry, i) => entry.item.max_attendees && counts[i] >= Number(entry.item.max_attendees);
   const replies = list.map((entry, i) => mine.has(entry.doc.id) ? `참석 취소 ${i + 1}` : full(entry, i) ? `대기 ${i + 1}` : `참석 ${i + 1}`);
   return skillText(['다가오는 모임', ...lines, '', '"참석 1"처럼 번호를 보내면 신청됩니다.'].join('\n'), [...replies, '내 일정']);
+}
+
+// 진행 중인 투표. 마감이 가까운 순으로 5개, 번호로 선택지를 열고 "투표 1-2"처럼 바로 투표한다.
+const kstLabel = ms => {
+  const d = new Date(Number(ms) + 9 * 3600000);
+  return `${d.getUTCMonth() + 1}월 ${d.getUTCDate()}일 ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+};
+const myBallot = (entries, user) => entries.find(e => String(e.user_id ?? e.userId) === String(user.id)
+  || (e.user_key != null && String(e.user_key) === String(user.username)));
+
+async function openPolls(db, linkRef, user, now = Date.now()) {
+  const [snap, clubs] = await Promise.all([db.collection('club_polls').where('closesAtMs', '>', now).get(), db.collection('clubs').get()]);
+  const clubMap = new Map(clubs.docs.map(d => [String(d.data().id ?? d.id), d.data()]));
+  const list = snap.docs.filter(d => !d.data().is_closed && clubMap.has(String(d.data().club_id ?? d.data().clubId)))
+    .sort((a, b) => a.data().closesAtMs - b.data().closesAtMs).slice(0, 5);
+  if (!list.length) return skillText('지금 진행 중인 투표가 없습니다.', MENU);
+  const ballots = await Promise.all(list.map(d => participantsOf(db, 'club_polls', d.id, d.data())));
+  await linkRef.update({ last_polls: list.map(d => ({ club_id: Number(d.data().club_id ?? d.data().clubId), poll_id: Number(d.data().id) })) });
+  const lines = list.map((d, i) => {
+    const p = d.data(), club = clubMap.get(String(p.club_id ?? p.clubId));
+    return `${i + 1}. [${club?.name ?? '모영'}] ${p.title ?? ''} (${ballots[i].length}명 참여${myBallot(ballots[i], user) ? ' · 투표함' : ''})\n   마감 ${kstLabel(p.closesAtMs)}`;
+  });
+  return skillText(['진행 중인 투표', ...lines, '', '"투표 1"처럼 번호를 보내면 선택지를 볼 수 있습니다.'].join('\n'), [...list.map((_, i) => `투표 ${i + 1}`), '일정']);
+}
+
+async function pollTarget(db, link, index) {
+  const target = (link.last_polls || [])[index - 1];
+  if (!target) return null;
+  const snap = await db.collection('club_polls').doc(`poll_${target.poll_id}`).get();
+  return snap.exists ? { target, poll: snap.data(), id: snap.id } : null;
+}
+
+async function showPoll(db, link, user, index) {
+  const found = await pollTarget(db, link, index);
+  if (!found) return skillText('투표 번호를 찾을 수 없습니다. "투표"를 다시 눌러 주세요.', ['투표']);
+  const { poll, id } = found, options = Array.isArray(poll.options) ? poll.options : [];
+  const ballots = await participantsOf(db, 'club_polls', id, poll);
+  const mine = myBallot(ballots, user);
+  const count = option => ballots.filter(b => (b.selected_option ?? b.selectedOption) === option).length;
+  const lines = options.map((o, j) => `${j + 1}) ${o} (${count(o)}명)${mine && (mine.selected_option ?? mine.selectedOption) === o ? ' - 내 선택' : ''}`);
+  return skillText([poll.title ?? '', poll.description ? cut(String(poll.description), 200) : null, `마감 ${kstLabel(poll.closesAtMs)}`, '', ...lines, '',
+    '아래 선택지를 누르면 투표됩니다. 다시 누르면 바꿀 수 있습니다.'].filter(line => line !== null).join('\n'),
+    [...options.slice(0, 9).map((o, j) => ({ label: o, text: `투표 ${index}-${j + 1}` })), '투표']);
+}
+
+async function vote(db, link, user, index, optionIndex) {
+  const found = await pollTarget(db, link, index);
+  if (!found) return skillText('투표 번호를 찾을 수 없습니다. "투표"를 다시 눌러 주세요.', ['투표']);
+  const option = (found.poll.options || [])[optionIndex - 1];
+  if (!option) return skillText('선택지 번호를 찾을 수 없습니다.', [`투표 ${index}`]);
+  try {
+    await saveParticipation(db, 'club_polls', found.id, found.target.club_id, user.username, option);
+    return skillText(`"${option}"에 투표했습니다.\n${found.poll.title ?? ''}`, [`투표 ${index}`, '투표', '일정']);
+  } catch (error) {
+    if (/[가-힣]/.test(String(error?.message))) return skillText(error.message, ['투표']);
+    throw error;
+  }
 }
 
 // 홈 화면과 같은 기준의 최신 교회 공지 1개(숨김 처리한 공지 제외).
@@ -265,6 +323,11 @@ async function converse(db, request, config, botUserKey, plusfriendUserKey) {
 
   if (['도움말', '시작', '메뉴', '처음으로'].includes(said)) return skillText(HELP, MENU);
   if (['공지', '교회 공지', '공지사항'].includes(said)) return await latestNotice(db, config);
+  if (['투표', '투표 목록'].includes(said)) return await openPolls(db, linkDoc.ref, user);
+  const voteMatch = said.match(/^투표\s?(\d)-(\d{1,2})$/);
+  if (voteMatch) return await vote(db, link, user, Number(voteMatch[1]), Number(voteMatch[2]));
+  const pollMatch = said.match(/^투표\s?(\d)$/);
+  if (pollMatch) return await showPoll(db, link, user, Number(pollMatch[1]));
   if (['메시지', '메시지함', '받은 메시지'].includes(said)) return await showThreads(db, linkDoc.ref, user);
   const open = said.match(/^대화\s?(\d)$/);
   if (open) {

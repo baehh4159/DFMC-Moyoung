@@ -238,4 +238,5 @@ functions/src/localBackfill.js가 기존 피드/홈 후처리를 재사용하고
 - 화면: `client/src/components/ScheduleActions.tsx`(캘린더·지도·공유·총무 메뉴), `utils/scheduleTools.ts`(날짜·캘린더·공유·D-day), `utils/linkify.tsx`, `utils/fontScale.ts`, `utils/installApp.ts`(홈 화면에 추가), `utils/csv.ts`(관리자 명단 받기). 딥링크: `ClubDetailPage`가 `?schedule=`·`?post=`를, `App`이 `?msg=`를 첫 렌더에서 기억해 처리한다(주소는 곧 정리됨).
 - PWA: `client/public/manifest.webmanifest`, `client/public/icons/*`. 서비스 워커 없음.
 - 매주 반복: `legacyApi.ts` 일정 `POST`의 `repeat_weeks`(1~8, 응답 `schedules`), 카카오 `공지`는 `kakaoChannel.js`의 `latestNotice`. 화면의 새 글 표시(`dfmc_seen_cache`)·피드 검색·홈 오늘 모임은 서버 변경 없이 `ClubDetailPage`·`LobbyPage`에서 처리한다.
-- 테스트: `functions/tests/convenience.test.mjs`, `waitlist.test.mjs`, `repeatNotice.test.mjs`.
+- 참석 한마디: `participation.js`의 `saveAttendNote`(`POST /api/clubs/:id/schedules/:sid/note`). 카카오 `투표`는 `kakaoChannel.js`의 `openPolls`·`showPoll`·`vote`(`kakao_links.last_polls`). 임시 저장은 `client/src/utils/draft.ts`.
+- 테스트: `functions/tests/convenience.test.mjs`, `waitlist.test.mjs`, `repeatNotice.test.mjs`, `noteVote.test.mjs`.

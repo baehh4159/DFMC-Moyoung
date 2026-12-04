@@ -13,6 +13,7 @@ import {
 import { ClubAnalyticsModal } from '../components/ClubAnalyticsModal';
 import { ScheduleActions } from '../components/ScheduleActions';
 import { linkify } from '../utils/linkify';
+import { useDraft } from '../utils/draft';
 import { sameWeekdayAfter, todayKst, addDays, nextWeekday, copyText, describeEventDate, friendlyDate } from '../utils/scheduleTools';
 
 interface ClubDetailPageProps {
@@ -95,6 +96,9 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
   // 게시글 링크(?post=)도 같은 방식으로 찾아가 강조한다.
   const focusPostRef = useRef<string | null>(new URLSearchParams(window.location.search).get('post'));
   const [highlightPostId, setHighlightPostId] = useState<number | null>(null);
+  // 참석 한마디 입력 중인 일정과 내용.
+  const [noteEdit, setNoteEdit] = useState<{ schedId: number; text: string } | null>(null);
+  const [noteSaving, setNoteSaving] = useState(false);
   // 피드 검색(불러온 글·일정·투표에서 찾는다).
   const [feedQuery, setFeedQuery] = useState('');
   // 지난번 이 모영을 본 시각. 그 뒤에 남이 올린 글·일정·투표에 '새 글'을 붙인다(처음 방문은 표시 없음).
@@ -103,7 +107,8 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
   })());
 
   // Feed Post Creation & Explorer File Upload
-  const [postContent, setPostContent] = useState('');
+  // 쓰다 만 글은 모영별로 임시 저장한다.
+  const [postContent, setPostContent] = useDraft(`post_${clubId}`);
   const [isSubmittingPost, setIsSubmittingPost] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
 
@@ -1004,6 +1009,30 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
     finally { setAttendingScheduleId(null); }
   };
 
+  // 참석 한마디 저장: 화면에 먼저 반영하고 서버 응답으로 맞춘다.
+  const saveAttendNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!noteEdit || noteSaving) return;
+    const { schedId, text } = noteEdit;
+    const before = data?.schedules.find(s => s.id === schedId);
+    if (!before) return;
+    const note = text.replace(/\s+/g, ' ').trim();
+    setNoteSaving(true);
+    setData(prev => prev ? { ...prev, schedules: prev.schedules.map(s => s.id !== schedId ? s : {
+      ...s, attendees: (s.attendees || []).map((a: any) => samePerson(a, user) ? { ...a, note } : a) }) } : prev);
+    try {
+      const res = await fetch(`/api/clubs/${clubId}/schedules/${schedId}/note`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify({ note }) });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error);
+      if (Array.isArray(result.attendees)) setData(prev => prev ? { ...prev, schedules: prev.schedules.map(s => s.id === schedId ? { ...s, attendees: result.attendees } : s) } : prev);
+      setNoteEdit(null);
+      flash(result.message);
+    } catch (error: any) {
+      setData(prev => prev ? { ...prev, schedules: prev.schedules.map(s => s.id === schedId ? before : s) } : prev);
+      flashErr(error.message || '한마디를 저장하지 못했습니다.');
+    } finally { setNoteSaving(false); }
+  };
+
   // 정원이 찬 일정의 대기 신청·취소. 자리가 나면 서버가 순서대로 참석으로 바꾸고 카카오톡으로 알린다.
   const handleToggleWaiting = async (scheduleId: number) => {
     if (attendingScheduleId !== null) return;
@@ -1097,6 +1126,18 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
     && (authorId === undefined || Number(authorId) !== Number(user.id)));
   const newBadge = <span className="new-badge">새 글</span>;
 
+  // 총무: 투표 결과를 글로 복사해 단체방 등에 붙여 넣는다.
+  const copyPollResult = async (poll: ClubPollItem) => {
+    const total = poll.total_votes || 0;
+    const lines = (poll.options || []).map(opt => {
+      const count = poll.option_counts?.[opt] || 0;
+      return `- ${opt}: ${count}명${total ? ` (${Math.round(count / total * 100)}%)` : ''}`;
+    });
+    const text = [`[${club.name}] ${poll.title}`, `${isPollClosed(poll) ? '최종 결과' : '중간 결과'} · 총 ${total}명 참여`, ...lines].join('\n');
+    if (await copyText(text)) flash('투표 결과를 복사했습니다.');
+    else flashErr('복사하지 못했습니다.');
+  };
+
   const copyPostLink = async (postId: number) => {
     const ok = await copyText(`${window.location.origin}/?club=${clubId}&post=${postId}`);
     if (ok) flash('글 링크를 복사했습니다.');
@@ -1108,7 +1149,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
     const id = Number(a.user_id ?? a.userId);
     const name = a.user_name || a.userName;
     const cell = a.user_cell || a.cellName;
-    const label = <>{name} {cell ? `(${cell})` : ''}</>;
+    const label = <>{name} {cell ? `(${cell})` : ''}{a.note ? <span className="attendee-note"> · {a.note}</span> : null}</>;
     const canMessage = onOpenMessages && isRealManager && Number.isFinite(id) && id !== Number(user.id) && !managerIds(club).includes(String(id));
     return canMessage ? (
       <button key={id || idx} type="button" className="chip chip-btn" style={{ fontSize: '11.5px', padding: '2px 8px' }}
@@ -2171,7 +2212,10 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                 fontWeight: '700'
               }}>
                 <span>📊 최종 투표 결과</span>
-                <span>총 참여 성도: {totalVotes}명</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                  총 참여 성도: {totalVotes}명
+                  {isHost && <button type="button" className="link-btn" style={{ fontSize: '11.5px', padding: 0 }} onClick={() => void copyPollResult(poll)}>결과 복사</button>}
+                </span>
               </div>
 
               {poll.options.map((opt) => {
@@ -3025,6 +3069,7 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '4px', borderTop: '1px solid #f1f5f9' }}>
                       <span style={{ fontSize: '11.5px', color: '#64748b' }}>
                         총 참여 성도: <strong>{totalVotes}명</strong> · {poll.creator_name} 개설
+                        {isHost && <button type="button" className="link-btn" style={{ fontSize: '11.5px', padding: '0 0 0 6px' }} onClick={() => void copyPollResult(poll)}>결과 복사</button>}
                       </span>
                       <button
                         type="button"
@@ -3187,6 +3232,19 @@ export const ClubDetailPage: React.FC<ClubDetailPageProps> = ({
                           </span>
                         )}
                       </div>
+                      {isAttending && (noteEdit?.schedId === sched.id ? (
+                        <form className="note-form" onSubmit={saveAttendNote}>
+                          <input className="form-input" value={noteEdit.text} maxLength={40} autoFocus placeholder="예: 차량 2명 가능, 30분 늦어요"
+                            onChange={e => setNoteEdit({ schedId: sched.id, text: e.target.value })} aria-label="참석 한마디" />
+                          <button type="submit" className="mini-btn" disabled={noteSaving}>저장</button>
+                          <button type="button" className="mini-btn" onClick={() => setNoteEdit(null)}>취소</button>
+                        </form>
+                      ) : (
+                        <button type="button" className="link-btn" style={{ fontSize: '12px', padding: '6px 0 0' }}
+                          onClick={() => setNoteEdit({ schedId: sched.id, text: attendees.find((a: any) => samePerson(a, user))?.note || '' })}>
+                          {attendees.find((a: any) => samePerson(a, user))?.note ? '내 한마디 고치기' : '한마디 남기기(카풀, 늦음 등)'}
+                        </button>
+                      ))}
                       {Boolean(sched.waitlist?.length) && (
                         <div className="waitlist-line">
                           <b>대기 {sched.waitlist!.length}명</b> · {sched.waitlist!.map(w => w.user_name).join(', ')}

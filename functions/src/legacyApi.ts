@@ -1,7 +1,7 @@
 import { readLegacyFeedPage } from '../lib/legacyFeedReader.js';
 import { setLegacyManagers, proposeHandover, agreeHandover, pendingHandovers, delegateManager } from '../lib/legacyManagers.js';
 import { samePerson, isClubManager } from '../lib/identity.js';
-import { saveParticipation, participantsOf, participantsByClub, withParticipants, createWithParticipants, capacityOf, waitlistOf, saveWaiting, promoteWaitlist } from '../src/participation.js';
+import { saveParticipation, participantsOf, participantsByClub, withParticipants, createWithParticipants, capacityOf, waitlistOf, saveWaiting, promoteWaitlist, saveAttendNote } from '../src/participation.js';
 import { parseMoyoungDate, scheduleTimes } from '../src/dateTime.js';
 import { findCell } from '../src/cellName.js';
 import { listThreads, unreadCount, readThread, sendMessage, messageTargets, messageAttendees } from '../src/messages.js';
@@ -947,6 +947,13 @@ export async function handleLegacyApi(db: any, requestUrl: URL, method: string, 
           if (!currentUsername) return makeResponse({ error: '로그인이 필요합니다.' }, 401);
           if (typeof body?.attending !== 'boolean') return makeResponse({ error: '참석 상태를 확인해 주세요.' }, 400);
           return makeResponse(await saveParticipation(db, 'club_schedules', 'sched_' + schedAttendMatch[1], clubId, currentUsername, body.attending));
+        }
+
+        // POST /api/clubs/:id/schedules/:schedId/note { note } 참석 한마디(40자, 빈 값이면 지움)
+        const schedNoteMatch = subPath.match(/^\/schedules\/(\d+)\/note$/);
+        if (schedNoteMatch && method === 'POST') {
+          if (!currentUsername) return makeResponse({ error: '로그인이 필요합니다.' }, 401);
+          return makeResponse(await saveAttendNote(db, 'sched_' + schedNoteMatch[1], clubId, currentUsername, body?.note ?? ''));
         }
 
         // POST /api/clubs/:id/schedules/:schedId/waitlist { waiting } 정원이 찬 일정 대기 신청·취소

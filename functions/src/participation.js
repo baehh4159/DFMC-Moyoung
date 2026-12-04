@@ -205,3 +205,28 @@ export async function promoteWaitlist(db, docId) {
   }
   return moved.entries;
 }
+
+// 참석 한마디(예: "차량 2명 가능", "30분 늦어요"). 내 참석 기록의 note만 바꿔 신청 순서는 그대로 둔다.
+export const NOTE_MAX = 40;
+export async function saveAttendNote(db, docId, clubId, username, note) {
+  if (!username) throw new Error('로그인이 필요합니다.');
+  if (typeof note !== 'string') throw new Error('한마디를 확인해 주세요.');
+  const text = note.replace(/\s+/g, ' ').trim();
+  if (text.length > NOTE_MAX) throw new Error(`한마디는 ${NOTE_MAX}자까지 쓸 수 있습니다.`);
+  const ref = db.collection('club_schedules').doc(docId);
+  const [target, profile] = await Promise.all([ref.get(), db.collection('users').doc(username).get()]);
+  if (!target.exists || !profile.exists) throw new Error('대상 또는 회원을 찾을 수 없습니다.');
+  const data = target.data(), user = profile.data();
+  if (Number(data.club_id ?? data.clubId) !== Number(clubId)) throw new Error('다른 모임의 항목입니다.');
+  const end = scheduleTimes(data).endsAtMs;
+  if (end === null || end <= Date.now()) throw new Error('이미 끝난 모임입니다.');
+  if (!migrated(data)) await migrateParticipation(db, 'club_schedules', docId);
+  const own = ref.collection('attendance').doc(participantKey({ user_id: user.id }));
+  await db.runTransaction(async tx => {
+    const mine = await tx.get(own);
+    if (!mine.exists) throw Object.assign(new Error('참석 신청 후 남길 수 있습니다.'), { status: 409 });
+    tx.update(own, { note: text });
+  });
+  const attendees = await participantsOf(db, 'club_schedules', docId, { participation_v: PARTICIPATION_V });
+  return { message: text ? '한마디를 남겼습니다.' : '한마디를 지웠습니다.', note: text, attendees };
+}

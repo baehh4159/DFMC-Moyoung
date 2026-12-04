@@ -127,6 +127,7 @@ export interface Attendee {
   userId: number;
   userName: string;
   cellName: string;
+  note?: string;
 }
 
 export interface ClubPollItem {

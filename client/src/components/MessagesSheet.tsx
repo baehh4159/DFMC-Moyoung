@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, X, Send, ChevronRight, Search, PenSquare, Users } from 'lucide-react';
 import { User, MessageThread, MessageItem, MessageClubOption } from '../types';
 import { linkify } from '../utils/linkify';
+import { useDraft } from '../utils/draft';
 
 // 총무↔구성원 1:1 메시지.
 // 구성원: 모영 총무에게 문의하고 자기 대화만 본다.
@@ -223,7 +224,8 @@ const ThreadView: React.FC<{ user: User; clubId: number; memberId?: number; titl
   const [messages, setMessages] = useState<MessageItem[] | null>(null);
   // 상대가 아직 읽지 않은 내 메시지 수(0이면 마지막 메시지 읽음).
   const [otherUnread, setOtherUnread] = useState(0);
-  const [text, setText] = useState('');
+  // 쓰다 만 메시지는 대화방별로 임시 저장한다.
+  const [text, setText] = useDraft(`msg_${clubId}_${memberId ?? 'me'}`);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   // 알림 링크로 바로 열면 제목을 모르므로 대화를 불러온 뒤 채운다.

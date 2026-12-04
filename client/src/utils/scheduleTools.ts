@@ -99,12 +99,12 @@ export function shareText(s: ScheduleLike, clubName: string, count?: number) {
   ].filter(Boolean).join('\n');
 }
 
-interface AttendeeLike { user_name?: string; userName?: string; user_cell?: string; cellName?: string }
+interface AttendeeLike { user_name?: string; userName?: string; user_cell?: string; cellName?: string; note?: string }
 export function attendeeListText(s: ScheduleLike, clubName: string, attendees: AttendeeLike[]) {
   const lines = attendees.map((a, i) => {
     const name = a.user_name || a.userName || '';
     const cell = a.user_cell || a.cellName || '';
-    return `${i + 1}. ${name}${cell ? ` (${cell})` : ''}`;
+    return `${i + 1}. ${name}${cell ? ` (${cell})` : ''}${a.note ? ` - ${a.note}` : ''}`;
   });
   return [`[${clubName}] ${s.title}`, `${friendlyDate(s)}${hasPlace(s.location) ? ` · ${s.location}` : ''}`,
     `참석 ${attendees.length}명${s.max_attendees ? ` / 정원 ${s.max_attendees}명` : ''}`, ...lines].join('\n');
